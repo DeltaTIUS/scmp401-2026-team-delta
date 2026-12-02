@@ -21,6 +21,8 @@ The SMS gateway that delivers the one-time code (SR-1.3) is an external third-pa
 
 The system runs inside one cloud **Virtual Private Cloud (VPC)** split into three subnets. Each subnet has its own security group (SG), a firewall rule set that allows only the listed inbound traffic. Everything not listed is denied.
 
+**Availability zones.** The app and data subnets each span several availability zones of the cloud region: the two Banking Core instances run in two different zones, and the PostgreSQL primary and its two standbys run in three different zones. Losing a whole zone therefore loses at most one app instance and one database node (section 5.2).
+
 ### Internet (client layer)
 
 The **Web Client** is a React single-page application running in the customer's browser. It is the only client in scope. The **Mobile App** is drawn greyed and dashed because native mobile applications are out of scope (SRS 1.3); the architecture would admit it later through the same gateway.
