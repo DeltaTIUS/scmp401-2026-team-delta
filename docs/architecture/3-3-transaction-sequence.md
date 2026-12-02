@@ -32,7 +32,7 @@ All module calls inside Banking Core are in-process Java calls on the same datab
 
 ## Main flow
 
-1. The browser sends `POST /api/transactions/withdraw` with the Account ID and amount A.
+1. The browser sends `POST /api/transactions/withdraw` with the Account ID, amount A and an `Idempotency-Key` header (a new UUID per withdrawal). The key is stored as `request_id` on the ledger entry under a UNIQUE constraint, so a retry after a lost response returns the original result instead of withdrawing twice (section 5.2).
 2. The WAF checks the request against the OWASP Core Rule Set; Nginx applies the limit of 60 requests per minute per session and forwards the request over internal TLS to a healthy Banking Core instance.
 3. `SessionValidator` checks the session in Redis. If it is missing or idle for more than 15 minutes, the response is **401** and the customer is sent to Log In; nothing is withdrawn.
 4. The Transaction Processor checks A > $0.00. If not, it returns **ERR_INVALID_AMOUNT** before any account data is read.
