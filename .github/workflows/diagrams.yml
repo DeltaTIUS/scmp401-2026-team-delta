@@ -1,0 +1,35 @@
+name: Diagrams
+
+# Checks that every PlantUML source in the repo renders without syntax errors,
+# so the committed .puml files stay editable and match their PNG exports.
+
+on:
+  pull_request:
+    branches: [main, develop]
+    paths: ["**/*.puml", ".github/workflows/diagrams.yml"]
+  push:
+    branches: [main, develop]
+    paths: ["**/*.puml", ".github/workflows/diagrams.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  check-diagrams:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Graphviz
+        run: sudo apt-get update && sudo apt-get install -y graphviz
+      - name: Download PlantUML
+        run: curl -sSL -o plantuml.jar https://github.com/plantuml/plantuml/releases/download/v1.2024.8/plantuml-1.2024.8.jar
+      - name: Check every .puml renders
+        run: |
+          mapfile -t files < <(git ls-files '*.puml')
+          echo "Checking ${#files[@]} diagram(s):"
+          printf '  %s\n' "${files[@]}"
+          java -jar plantuml.jar -checkonly -failfast2 "${files[@]}"
