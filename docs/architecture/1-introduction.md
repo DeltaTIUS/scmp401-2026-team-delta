@@ -52,3 +52,41 @@ Two points go slightly beyond the SRS. Both are recorded in the decision log (Se
 
 - **Read-only `AUDITOR` role.** Besides `CUSTOMER`, the architecture defines an `AUDITOR` role that may only read the audit log. It has no user interface and no use case in this milestone. It exists so that transaction logs can be reviewed without giving administrators access to them, as the brief requires (Task 3). It does not conflict with staff functions being out of scope, because an auditor cannot create, change or delete anything.
 - **Wider audit scope.** SRS 5.4 requires an audit entry for every monetary transaction and every security event. The architecture also audits every balance inquiry and every login attempt, successful or not, as the Milestone 2 brief asks (Section 4.4).
+
+## 1.3 Architectural Drivers
+
+The architecture of a system largely decides its non-functional properties (Chapter 5.1, Table 4.2). The quality attributes below drive the design. They are ranked: when two of them conflict, the higher one wins.
+
+| Rank | Driver | Chapter 5.1 attribute | Target from the SRS | SRS IDs | Main architectural response |
+|---|---|---|---|---|---|
+| 1 | Security | Security | TLS 1.3 in transit, AES-256 at rest, BCrypt cost 12, lockout after 3 failures in 5 minutes, one-time code before any account data, 15-minute idle timeout | UR-1, SR-1.1 to SR-1.3, NFR 5.1 | Authentication isolated in its own module; WAF and gateway in front of the application; least-privilege database roles (Section 4) |
+| 2 | Transaction consistency | Reliability | Every deposit and withdrawal is atomic; a failed withdrawal changes nothing and returns ERR_INSUFFICIENT_FUNDS | SR-3.1, SR-3.2, SR-2.1, SR-2.3 | One deployable application and one database, so each money movement is one local ACID transaction with a row lock (Sections 2.1, 3.3) |
+| 3 | Availability | Availability, Resilience | Available at least 99.9% of scheduled business hours in each calendar month | NFR 5.2 | Two application instances, PostgreSQL synchronous standby with automatic failover, no lost commits (Section 5.2) |
+| 4 | Latency | Responsiveness | Balance inquiry under 1.5 s at 50 concurrent requests | SR-3.3, NFR 5.2 | In-process module calls, indexed primary-key reads, sessions in Redis (Section 5.2) |
+| 5 | Auditability | Security | One immutable audit entry per monetary transaction and security event | NFR 5.4 | Transactional outbox and an asynchronous, append-only Audit Logger (Section 4.4) |
+| 6 | Maintainability and testability | Maintainability | Every pull request passes the JUnit suite | NFR 5.3 | Ports and adapters, so the database and the SMS Gateway can be replaced by test doubles |
+
+Usability (Table 4.2) is handled in the user interface design and does not shape the structure of the system.
+
+### Why security and consistency come first
+
+A bank's core asset is the correctness and confidentiality of its customers' money. A slow page is an inconvenience: the customer waits or tries again. A wrong balance, a withdrawal that is half applied, or a stolen session is a loss of money and trust that cannot be undone by trying again, and it creates legal liability for the bank.
+
+The ranking is therefore applied consistently in later sections. When there is a conflict, the architecture gives up speed or availability before it gives up security or consistency:
+
+- During a network partition, the system refuses money movements rather than risk two different balances (CP choice, Section 5.1).
+- The standby database is synchronous, so every commit waits for the standby. This costs some write latency but means no confirmed transaction can be lost in a failover.
+- Passwords are hashed with BCrypt at cost factor 12, which is deliberately slow, so that stolen hashes are expensive to crack.
+
+Chapter 5.1 also warns that complex systems are harder to change safely and that programmers are more likely to introduce security vulnerabilities in them. This is one reason the architecture prefers a single, well-structured application over a distributed system (Section 2.1 (d)).
+
+## 1.4 Constraints
+
+| Constraint | Effect on the architecture |
+|---|---|
+| Six-person student team, one sprint, no dedicated operations staff | Favours one deployable application over many independently deployed services |
+| Technology chosen in Milestone 1: Java 17, JUnit, GitHub Actions CI (NFR 5.3) | Banking Core is a Java 17 application; tests run on every pull request |
+| One client channel: a web application | No BFF or mobile API layer |
+| Load target: 50 concurrent requests (NFR 5.2) | No need for independent scaling of separate services |
+| Fixed business rules: L_max, B_min, r, USD only | Rules live in the domain core as constants, not in a configurable rules engine |
+| Every team member defends their own section in a live defense | Patterns are chosen only where the team can justify them against a requirement |
