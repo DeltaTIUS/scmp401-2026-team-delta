@@ -26,9 +26,10 @@ The audit trail records every security-relevant and money-relevant event in an a
 | `account_id` | The account concerned, if any |
 | `amount` | A, for deposits and withdrawals |
 | `result` | `SUCCESS`, or the error code such as `ERR_INSUFFICIENT_FUNDS` |
+| `source_ip` | Client IP address as forwarded by the API Gateway; filled for login events (`LOGIN_SUCCESS`, `LOGIN_FAILED`, `ACCOUNT_LOCKED`) to support investigations of brute-force attempts |
 | `logged_at` | When the Audit Logger appended the entry |
 
-No passwords, one-time codes, session tokens or contact details are ever written to the audit log. The source IP address is stored with login events to support investigations of brute-force attempts.
+No passwords, one-time codes, session tokens or contact details are ever written to the audit log.
 
 ## How an event travels: the transactional outbox
 
