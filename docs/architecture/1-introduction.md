@@ -28,7 +28,7 @@ The SRS use case model (SRS 1.2, 6.1) places three actors outside the boundary o
 |---|---|
 | Customer | A user of the Web Client (browser), with the application role `CUSTOMER` |
 | Auth Server | The Auth Module of Banking Core, together with the `auth` schema and the Redis session store |
-| Core Banking Database | The PostgreSQL 16 cluster (primary and synchronous standby) |
+| Core Banking Database | The PostgreSQL 16 cluster (one primary and two standbys; every commit is confirmed by at least one standby) |
 
 The use case diagram of Milestone 1 therefore remains valid: it shows the system from the customer's point of view, and this document shows how the system is built inside.
 
@@ -75,7 +75,7 @@ A bank's core asset is the correctness and confidentiality of its customers' mon
 The ranking is therefore applied consistently in later sections. When there is a conflict, the architecture gives up speed or availability before it gives up security or consistency:
 
 - During a network partition, the system refuses money movements rather than risk two different balances (CP choice, Section 5.1).
-- The standby database is synchronous, so every commit waits for the standby. This costs some write latency but means no confirmed transaction can be lost in a failover.
+- The database has two standbys, and every commit waits until at least one of them confirms it. This costs some write latency but means no confirmed transaction can be lost in a failover.
 - Passwords are hashed with BCrypt at cost factor 12, which is deliberately slow, so that stolen hashes are expensive to crack.
 
 Chapter 5.1 also warns that complex systems are harder to change safely and that programmers are more likely to introduce security vulnerabilities in them. This is one reason the architecture prefers a single, well-structured application over a distributed system (Section 2.1 (d)).
