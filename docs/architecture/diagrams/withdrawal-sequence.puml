@@ -46,7 +46,13 @@ note over C, DB
   account belongs to the customer and is ACTIVE. Example: Current Account, balance $200.00.
 end note
 
-C -> GW : POST /api/transactions/withdraw\n{accountId, amount A}\nHTTPS (TLS 1.3), session cookie
+C -> GW : POST /api/transactions/withdraw\n{accountId, amount A}\nIdempotency-Key: <UUID>\nHTTPS (TLS 1.3), session cookie
+note left of GW
+  Idempotency-Key: one UUID per withdrawal,
+  stored as ledger request_id (UNIQUE).
+  A retry with the same key returns the
+  original result, never a second withdrawal.
+end note
 activate GW
 GW -> GW : WAF rules (OWASP CRS: SQLi, XSS)\nrate limit 60/min per session
 GW -> AUTH : forward\nHTTPS (internal TLS)
