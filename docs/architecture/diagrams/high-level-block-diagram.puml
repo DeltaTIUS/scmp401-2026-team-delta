@@ -1,0 +1,80 @@
+@startuml high-level-block-diagram
+' High-level architecture block diagram, section 3.1.
+' Export: PLANTUML_LIMIT_SIZE=8192 plantuml -tpng docs/architecture/diagrams/high-level-block-diagram.puml
+
+left to right direction
+skinparam dpi 170
+skinparam shadowing false
+skinparam defaultFontName Helvetica
+skinparam defaultFontSize 12
+skinparam ArrowFontSize 10
+skinparam ArrowColor #2D3748
+skinparam rectangle {
+  RoundCorner 8
+}
+skinparam frame {
+  BorderColor #1F5FA8
+  FontColor #1F5FA8
+}
+skinparam node {
+  BackgroundColor #EAF4FD
+  BorderColor #2B6CB0
+}
+skinparam database {
+  BackgroundColor #FDEBCB
+  BorderColor #B7561F
+}
+skinparam queue {
+  BackgroundColor #E6F4EA
+  BorderColor #2F855A
+}
+
+title High-Level Architecture: Secure Banking Application
+
+cloud "Internet" as INET {
+  node "Web Client\nReact single-page app\n(browser)" as WEB
+  node "Mobile App\n(out of scope, SRS 1.3)" as MOB #F2F2F2;line.dashed;line:A0A0A0;text:808080
+}
+
+frame "VPC  (cloud virtual private network)" as VPC {
+
+  frame "Public subnet (DMZ)\nSG-edge: inbound 443 only" as PUB {
+    rectangle "WAF\nCloud WAF, OWASP Core Rule Set\nblocks SQLi, XSS, bad bots" as WAF #FFF5F5;line:C53030
+    node "API Gateway / Reverse Proxy\nNginx\nTLS 1.3 termination, rate limiting,\nCORS, routing, load balancing" as GW
+    rectangle "NAT Gateway\noutbound only" as NAT #F7FAFC;line:718096
+  }
+
+  frame "Private app subnet\nSG-app: inbound 8443 from SG-edge only" as APP {
+    rectangle "Banking Core  (Java 17, Spring Boot)\ninstance 1 and instance 2\n----\nAuth Module\nAccount Engine\nTransaction Processor\nAudit Logger\nNotification Adapter\nOutbox Relay" as CORE #EAF4FD;line:2B6CB0
+    queue "RabbitMQ\nqueue: audit-events" as MQ
+  }
+
+  frame "Private data subnet (no internet route)\nSG-data: inbound 5432 / 6379 from SG-app only" as DATA {
+    database "PostgreSQL 16 primary\nschemas: auth, account,\nledger, audit, outbox\nAES-256 encrypted storage" as PG
+    database "PostgreSQL standby 1\nsynchronous (ANY 1)" as PGS1
+    database "PostgreSQL standby 2\nsynchronous (ANY 1)" as PGS2
+    database "Redis primary + replica\nsessions, one-time code hashes,\nrate-limit and failed-attempt counters" as REDIS
+  }
+}
+
+cloud "External" as EXT {
+  rectangle "SMS Gateway\nthird-party SMS API" as SMS #F7FAFC;line:718096
+}
+
+WEB --> WAF : HTTPS (TLS 1.3)
+MOB ..> WAF : (future)
+WAF --> GW : HTTPS (TLS 1.3)
+GW --> CORE : HTTPS (internal TLS)\nround-robin, health checks
+CORE --> PG : SQL over JDBC (TLS)
+CORE --> REDIS : RESP over TLS
+CORE --> MQ : AMQPS\n(Outbox Relay publishes)
+MQ --> CORE : AMQPS\n(Audit Logger consumes)
+PG --> PGS1 : streaming replication (TLS)
+PG --> PGS2 : streaming replication (TLS)
+CORE --> NAT : HTTPS (outbound)
+NAT --> SMS : HTTPS (TLS 1.3)\nSMS API call
+
+' Layout only: keep the External cloud to the right of the app subnet
+CORE -[hidden]-> SMS
+
+@enduml
