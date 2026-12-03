@@ -1,0 +1,103 @@
+@startuml components
+' Component and interface breakdown of Banking Core (architecture section 3.2).
+' Export: plantuml -tpng docs/architecture/diagrams/components.puml
+
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontName Helvetica
+skinparam componentStyle uml2
+skinparam component {
+  BackgroundColor #EAF4FD
+  BorderColor #2B6CB0
+}
+skinparam database {
+  BackgroundColor #FDEBCB
+  BorderColor #B7561F
+}
+skinparam queue {
+  BackgroundColor #E6F4EA
+  BorderColor #2F855A
+}
+
+title Component and Interface Breakdown: Banking Core
+
+actor "Customer\n(Web Client, React)" as WEB
+component "API Gateway\n(Nginx, TLS 1.3)" as GW
+
+package "Banking Core (Java 17 / Spring Boot): one deployable, two instances" {
+
+  interface "Auth API\nLoginUseCase\nVerifyOtpUseCase\nLogoutUseCase" as I_AUTHAPI
+  interface "SessionValidator" as I_SESS
+  interface "Account API\nOpenAccountUseCase\nGetBalanceUseCase" as I_ACCAPI
+  interface "AccountLockPort\nlockAccount()\nupdateBalance()" as I_LOCK
+  interface "Transaction API\nWithdrawUseCase\nDepositUseCase" as I_TXNAPI
+  interface "OtpSender" as I_OTP
+  interface "AuditEventPublisher" as I_AUDPUB
+
+  component "Auth Module" as AUTH
+  component "Account Engine" as ACC
+  component "Transaction Processor" as TXN
+  component "Notification Adapter" as NOTIF
+  component "Outbox Relay" as RELAY
+  component "Audit Logger" as AUD
+}
+
+node "PostgreSQL 16 cluster (primary + 2 synchronous standbys)\none schema per module, AES-256 encrypted storage" {
+  database "auth\n(credential)" as DB_AUTH
+  database "account\n(customer, account)" as DB_ACC
+  database "ledger\n(ledger_entry)" as DB_LEDGER
+  database "outbox\n(audit_event)" as DB_OUTBOX
+  database "audit\n(audit_log)" as DB_AUDIT
+}
+
+database "Redis\nsessions, code hashes,\ncounters" as REDIS
+queue "RabbitMQ\naudit-events" as MQ
+cloud "SMS Gateway\n(third-party API)" as SMS
+
+' Who provides which interface
+AUTH -up- I_AUTHAPI
+AUTH -- I_SESS
+ACC -up- I_ACCAPI
+ACC -- I_LOCK
+TXN -up- I_TXNAPI
+NOTIF -- I_OTP
+
+' Requests from outside
+WEB --> GW : HTTPS (TLS 1.3)
+GW --> I_AUTHAPI : HTTPS /api/auth/*
+GW --> I_ACCAPI : HTTPS /api/accounts
+GW --> I_TXNAPI : HTTPS /api/transactions/*
+
+' Calls between modules (in-process Java calls)
+ACC ..> I_SESS : validate session
+TXN ..> I_SESS : validate session
+TXN ..> I_LOCK : lock + update\n(same transaction)
+AUTH ..> I_OTP : send code
+
+' Audit events (written in the same transaction as the change)
+AUTH ..> I_AUDPUB
+ACC ..> I_AUDPUB
+TXN ..> I_AUDPUB
+I_AUDPUB ..> DB_OUTBOX : INSERT\n(same transaction)
+
+' Each module reaches only its own data
+AUTH --> DB_AUTH : SQL / JDBC (TLS)
+AUTH --> REDIS : RESP (TLS)
+ACC --> DB_ACC : SQL / JDBC (TLS)
+TXN --> DB_LEDGER : SQL / JDBC (TLS)
+RELAY --> DB_OUTBOX : SELECT ... FOR UPDATE\nSKIP LOCKED
+RELAY --> MQ : AMQPS publish
+MQ --> AUD : AMQPS consume
+AUD --> DB_AUDIT : INSERT only\n(role audit_writer)
+NOTIF --> SMS : HTTPS via NAT
+
+legend right
+  **Rules**
+  Solid line from a module to an interface = the module provides it
+  Dashed arrow = in-process Java call through the interface
+  A module reads and writes only its own schema
+  No module calls another module's classes or tables directly
+  Withdraw/deposit: account + ledger + outbox in ONE transaction
+endlegend
+
+@enduml
