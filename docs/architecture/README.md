@@ -61,3 +61,4 @@ To edit a diagram, change the `.puml` file, render it with PlantUML (or paste it
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 0.1 | 2026-12-02 | Aiman | Folder structure, section index, diagram conventions |
+| 0.2 | 2026-12-03 | Team | Sections 1 to 5 and the defense slides merged; traceability (§6) and decision log (§7) added |
