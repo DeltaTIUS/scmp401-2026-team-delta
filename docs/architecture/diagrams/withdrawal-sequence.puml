@@ -1,0 +1,137 @@
+@startuml withdrawal-sequence
+' Atomic withdrawal sequence (Withdraw Funds, UC-03, SR-3.1), section 3.3.
+' Export: plantuml -tpng docs/architecture/diagrams/withdrawal-sequence.puml
+
+skinparam dpi 170
+skinparam shadowing false
+skinparam defaultFontName Helvetica
+skinparam defaultFontSize 12
+skinparam ArrowFontSize 11
+skinparam ArrowColor #2D3748
+skinparam sequenceMessageAlign left
+skinparam responseMessageBelowArrow true
+skinparam ParticipantPadding 12
+skinparam BoxPadding 8
+skinparam sequence {
+  LifeLineBorderColor #718096
+  ParticipantBorderColor #2D3748
+  ParticipantBackgroundColor #EDF2F7
+  GroupBorderColor #4A5568
+  GroupHeaderFontStyle bold
+}
+
+title Atomic Withdrawal (UC-03 Withdraw Funds, SR-3.1)
+
+actor "Customer\n(Web Client, React)" as C
+box "Public subnet (DMZ)" #FFF5F5
+  participant "WAF +\nAPI Gateway\n(Nginx)" as GW
+end box
+box "Private app subnet: Banking Core (Java 17 / Spring Boot)" #F0FFF4
+  participant "Auth filter\n(SessionValidator)" as AUTH
+  participant "Transaction\nProcessor\n(WithdrawUseCase)" as TP
+  participant "Account Engine\n(AccountLockPort)" as AE
+  participant "Outbox Relay" as RELAY
+  participant "Audit Logger" as AL
+end box
+box "Private data subnet" #EBF8FF
+  database "Redis\n(sessions)" as R
+  database "PostgreSQL 16\nprimary\n(+2 sync standbys)" as DB
+end box
+box "Private app subnet" #F0FFF4
+  queue "RabbitMQ\naudit-events" as MQ
+end box
+
+note over C, DB
+  **Preconditions:** customer logged in (UC-01: password + SMS code), session alive in Redis;
+  account belongs to the customer and is ACTIVE. Example: Current Account, balance $200.00.
+end note
+
+C -> GW : POST /api/transactions/withdraw\n{accountId, amount A}\nIdempotency-Key: <UUID>\nHTTPS (TLS 1.3), session cookie
+note left of GW
+  Idempotency-Key: one UUID per withdrawal,
+  stored as ledger request_id (UNIQUE).
+  A retry with the same key returns the
+  original result, never a second withdrawal.
+end note
+activate GW
+GW -> GW : WAF rules (OWASP CRS: SQLi, XSS)\nrate limit 60/min per session
+GW -> AUTH : forward\nHTTPS (internal TLS)
+deactivate GW
+activate AUTH
+AUTH -> R : GET session\nRESP over TLS
+R --> AUTH : session record / none
+
+alt session missing or idle > 15 min
+  AUTH --> C : 401 Unauthorized → redirect to Log In\n(nothing withdrawn)
+else session valid
+  AUTH -> R : refresh last activity
+  AUTH -> TP : withdraw(userId, accountId, A)\nin-process Java call
+  deactivate AUTH
+  activate TP
+
+  alt A <= 0
+    TP --> C : 400 ERR_INVALID_AMOUNT\n(no account data read, nothing changes)
+  else A > 0
+    TP -> DB : BEGIN\nSQL over JDBC with TLS
+    activate DB
+    TP -> AE : lockAccount(accountId)
+    activate AE
+    AE -> DB : SELECT balance, type, status, customer_id\nFROM account.account WHERE account_id = ?\n**FOR UPDATE**
+    note right of DB
+      **Row lock held until COMMIT/ROLLBACK.**
+      A second withdrawal on the same
+      account waits here (lock_timeout 3 s).
+    end note
+    DB --> AE : row (locked)
+    AE --> TP : Account {type, balance, status, owner}
+    deactivate AE
+
+    alt account not owned by customer or not ACTIVE
+      TP -> DB : ROLLBACK
+      TP --> C : 404 "Account not available"
+    else Verify Balance passes\nCURRENT: Balance + 500 >= A  |  SAVINGS: Balance - A >= 100
+      TP -> AE : updateBalance(accountId, Balance - A)
+      activate AE
+      AE -> DB : UPDATE account.account SET balance = ?
+      deactivate AE
+      TP -> DB : INSERT INTO ledger.ledger_entry\n(WITHDRAWAL, A, balance_after)
+      TP -> DB : INSERT INTO outbox.audit_event\n(WITHDRAWAL_ACCEPTED, userId, accountId, A)
+      TP -> DB : COMMIT
+      DB -> DB : WAL flushed + confirmed by\nANY 1 of 2 sync standbys (RPO = 0)
+      DB --> TP : committed (row lock released)
+      deactivate DB
+      TP --> C : 200 OK {amount A, new balance}\nHTTPS
+    else Verify Balance fails (e.g. Current $200, A = $701)
+      TP -> DB : ROLLBACK (row lock released, nothing changed)
+      activate DB
+      TP -> DB : BEGIN; INSERT INTO outbox.audit_event\n(WITHDRAWAL_REJECTED, ERR_INSUFFICIENT_FUNDS); COMMIT
+      deactivate DB
+      TP --> C : 422 ERR_INSUFFICIENT_FUNDS\n→ Display Overdraft Warning (UC-03 ext. 3a)
+    end
+
+    group exception: database error, lock timeout or app crash before COMMIT
+      TP -> DB : ROLLBACK (or PostgreSQL aborts the open\ntransaction when the connection drops)
+      note right of DB
+        No COMMIT = no balance change,
+        no ledger entry, no outbox event.
+      end note
+      TP --> C : 503 "Transaction could not be completed,\nplease try again"
+    end
+  end
+  deactivate TP
+end
+
+== Asynchronous audit (after COMMIT, outside the customer's request) ==
+
+loop every 500 ms in each Banking Core instance
+  RELAY -> DB : SELECT ... FROM outbox.audit_event\nWHERE published_at IS NULL\nFOR UPDATE SKIP LOCKED
+  RELAY -> MQ : publish event\nAMQPS (publisher confirm)
+  RELAY -> DB : UPDATE outbox.audit_event\nSET published_at = now()
+end
+MQ -> AL : deliver event (at-least-once)
+activate AL
+AL -> DB : INSERT INTO audit.audit_log ...\nON CONFLICT (event_id) DO NOTHING\n(role audit_writer: INSERT only)
+AL -> MQ : ack
+deactivate AL
+
+@enduml
