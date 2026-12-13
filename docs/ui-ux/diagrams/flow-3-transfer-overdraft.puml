@@ -1,0 +1,81 @@
+@startuml flow-3-transfer-overdraft
+title Flow 3: Transfer with overdraft handling and receipt (CR-1, SR-2.1, SR-2.3, SR-3.1)
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontName Arial
+
+|Customer|
+start
+:Open Transfer form;
+:Choose source account, target
+(own account or 10-digit account number), amount A;
+|Web UI|
+if (A > 0, two decimals,\nsource <> target?) then (no)
+  :Show inline error
+  (ERR_INVALID_AMOUNT / ERR_SAME_ACCOUNT);
+  stop
+else (yes)
+endif
+if (Current account and transfer\ngoes below 0 but within $500?) then (yes)
+  :Show overdraft warning modal
+  "This uses $X of your $500 overdraft. Continue?";
+  |Customer|
+  if (Confirm?) then (no)
+    :Back to form;
+    stop
+  else (yes)
+  endif
+else (no)
+endif
+|Web UI|
+:POST /api/v1/transfers
+(Bearer + Idempotency-Key);
+|API|
+|Database|
+:BEGIN;
+if (request_id already used?) then (yes)
+  :ROLLBACK;
+  |API|
+  :409 ERR_DUPLICATE_REQUEST;
+  stop
+else (no)
+endif
+|Database|
+:SELECT both accounts ORDER BY account_id
+FOR UPDATE (row locks, no deadlock);
+|API|
+if (Both accounts exist and ACTIVE,\nowner OK, user not FROZEN?) then (no)
+  |Database|
+  :ROLLBACK;
+  |API|
+  :403 ERR_ACCOUNT_FROZEN /
+  404 ERR_ACCOUNT_NOT_FOUND;
+  |Web UI|
+  :Show error banner;
+  stop
+else (yes)
+endif
+|API|
+if (Rule passes?\nCurrent: balance + 500 >= A\nSavings: balance - A >= 100) then (no)
+  |Database|
+  :ROLLBACK, then record FAILED transaction
+  and audit event in a separate transaction;
+  |API|
+  :400 ERR_INSUFFICIENT_FUNDS;
+  |Web UI|
+  :Show error modal;
+  stop
+else (yes)
+endif
+|Database|
+:UPDATE source balance - A;
+:UPDATE target balance + A;
+:INSERT ledger transaction COMPLETED;
+:INSERT outbox audit event;
+:COMMIT;
+|API|
+:201 TxReceipt (balancesAfter);
+|Web UI|
+:Render receipt, update dashboard cards;
+stop
+@enduml
