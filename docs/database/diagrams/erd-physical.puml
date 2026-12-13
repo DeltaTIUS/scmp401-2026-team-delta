@@ -1,0 +1,167 @@
+@startuml erd-physical
+!pragma layout smetana
+' Physical data model: PostgreSQL 16 schemas, SQL types, nullability, keys, constraints and indexes
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontName Arial
+skinparam entity {
+  BackgroundColor #F5F8FC
+  BorderColor #1F3A5F
+}
+skinparam package {
+  BackgroundColor #FFFFFF
+  BorderColor #8AA1BD
+}
+title Secure Banking Application: Physical ERD, PostgreSQL 16 (Milestone 3)
+
+package "auth" {
+  entity "auth.users" as users {
+    * user_id : UUID <<PK>>
+    --
+    * full_name : VARCHAR(100)
+    * email : VARCHAR(254) <<UNIQUE>>
+    * phone : VARCHAR(20) <<UNIQUE>>
+    * password_hash : CHAR(60)
+    * role : VARCHAR(10)
+    * status : VARCHAR(10) = 'ACTIVE'
+    * failed_login_count : SMALLINT = 0
+    locked_until : TIMESTAMPTZ NULL
+    * created_at : TIMESTAMPTZ = now()
+    --
+    CHECK role IN (CUSTOMER, ADMIN, AUDITOR)
+    CHECK status IN (ACTIVE, LOCKED, FROZEN)
+  }
+  entity "auth.mfa_factors" as mfa_factors {
+    * factor_id : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * method : VARCHAR(4)
+    secret_enc : BYTEA NULL
+    * is_verified : BOOLEAN = false
+    * created_at : TIMESTAMPTZ = now()
+    --
+    CHECK method IN (TOTP, SMS)
+    CHECK method = SMS OR secret_enc IS NOT NULL
+    INDEX (user_id)
+  }
+}
+
+package "account" {
+  entity "account.accounts" as accounts {
+    * account_id : UUID <<PK>>
+    --
+    * account_number : CHAR(10) <<UNIQUE>>
+    * user_id : UUID <<FK>>
+    * account_type : VARCHAR(7)
+    * currency : CHAR(3) = 'USD'
+    * balance : DECIMAL(15,2) = 0.00
+    * overdraft_limit : DECIMAL(15,2) = 0.00
+    * status : VARCHAR(6) = 'ACTIVE'
+    * created_at : TIMESTAMPTZ = now()
+    --
+    CHECK account_number = 10 digits
+    CHECK account_type IN (CURRENT, SAVINGS)
+    CHECK status IN (ACTIVE, FROZEN, CLOSED)
+    CHECK balance + overdraft_limit >= 0.00
+    CHECK overdraft_limit BETWEEN 0 AND 500
+    CHECK account_type = CURRENT OR
+      (overdraft_limit = 0 AND balance >= 100.00)
+    INDEX (user_id)
+  }
+}
+
+package "ledger" {
+  entity "ledger.transactions" as transactions {
+    * transaction_id : UUID <<PK>>
+    --
+    source_account_id : UUID NULL <<FK>>
+    target_account_id : UUID NULL <<FK>>
+    * amount : DECIMAL(15,2)
+    * tx_type : VARCHAR(17)
+    * status : VARCHAR(9)
+    failure_code : VARCHAR(40) NULL
+    * request_id : UUID <<UNIQUE>>
+    * initiated_by : UUID <<FK>>
+    * created_at : TIMESTAMPTZ = now()
+    --
+    CHECK amount > 0
+    CHECK source_account_id <> target_account_id
+    CHECK source or target IS NOT NULL
+    CHECK tx_type IN (DEPOSIT, WITHDRAWAL,
+      TRANSFER_INTERNAL, TRANSFER_EXTERNAL, INTEREST)
+    CHECK status IN (PENDING, COMPLETED, FAILED)
+    TRIGGER: no UPDATE, no DELETE
+    INDEX (source_account_id, created_at)
+    INDEX (target_account_id, created_at)
+  }
+}
+
+package "audit" {
+  entity "audit.audit_logs" as audit_logs {
+    * log_id : BIGINT IDENTITY <<PK>>
+    --
+    * event_id : UUID <<UNIQUE>>
+    * occurred_at : TIMESTAMPTZ
+    * logged_at : TIMESTAMPTZ = now()
+    actor_user_id : UUID NULL <<ref>>
+    * event_type : VARCHAR(40)
+    account_id : UUID NULL <<ref>>
+    transaction_id : UUID NULL <<ref>>
+    amount : DECIMAL(15,2) NULL
+    * result : VARCHAR(40)
+    ip_address : INET NULL
+    --
+    TRIGGER: no UPDATE, no DELETE
+    INDEX (occurred_at)
+    INDEX (transaction_id)
+    INDEX (event_type, occurred_at)
+  }
+}
+
+package "outbox" {
+  entity "outbox.audit_event" as audit_event {
+    * event_id : UUID <<PK>>
+    --
+    * occurred_at : TIMESTAMPTZ
+    user_id : UUID NULL
+    * event_type : VARCHAR(40)
+    account_id : UUID NULL
+    transaction_id : UUID NULL
+    amount : DECIMAL(15,2) NULL
+    * result : VARCHAR(40)
+    ip_address : INET NULL
+    published_at : TIMESTAMPTZ NULL
+    --
+    INDEX (published_at) WHERE published_at IS NULL
+  }
+}
+
+package "config" {
+  entity "config.system_parameters" as system_parameters {
+    * param_key : VARCHAR(50) <<PK>>
+    --
+    * param_value : VARCHAR(100)
+    description : VARCHAR(255) NULL
+    updated_by : UUID NULL <<FK>>
+    * updated_at : TIMESTAMPTZ = now()
+  }
+}
+
+users ||--o{ mfa_factors
+users ||--o{ accounts
+users ||--o{ transactions
+accounts |o--o{ transactions
+accounts |o--o{ transactions
+users |o..o{ audit_logs
+accounts |o..o{ audit_logs
+transactions |o..o{ audit_logs
+users |o--o{ system_parameters
+
+legend right
+  * = NOT NULL, PK = primary key, FK = foreign key, UK = unique key
+  ref = stored ID without a foreign key (dashed line)
+endlegend
+@enduml
