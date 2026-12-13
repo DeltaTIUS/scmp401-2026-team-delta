@@ -1,0 +1,80 @@
+@startuml flow-2-login-dashboard
+title Flow 2: Login, second factor and dashboard (UR-1, UR-3)
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontName Arial
+
+|Customer|
+start
+:Enter email and password on Login;
+|Web UI|
+:POST /api/v1/auth/login;
+|API|
+|Database|
+:Read auth.users by email;
+|API|
+if (User status LOCKED\nand locked_until in future?) then (yes)
+  :403 ERR_ACCOUNT_LOCKED;
+  |Web UI|
+  :Show lockout banner;
+  stop
+else (no)
+endif
+|API|
+if (BCrypt password check OK?) then (no)
+  |Database|
+  :Increment failed_login_count, audit event;
+  if (3 failures within 5 minutes?) then (yes)
+    :Set status LOCKED for 15 minutes,
+    audit LOCKOUT (SR-1.2);
+  else (no)
+  endif
+  |API|
+  :401 ERR_INVALID_CREDENTIALS;
+  |Web UI|
+  :Show error banner;
+  stop
+else (yes)
+endif
+|Database|
+:Reset failed_login_count;
+|API|
+:200 {mfaRequired: true, mfaToken};
+|Web UI|
+:Show 2FA prompt (no account data yet);
+|Customer|
+:Enter 6-digit code;
+|Web UI|
+:POST /api/v1/auth/mfa/verify;
+|API|
+if (Code valid?) then (no)
+  :401 ERR_INVALID_MFA;
+  |Web UI|
+  :Show error banner, allow retry;
+  stop
+else (yes)
+endif
+|API|
+:200 {accessToken, expiresIn, user} (SR-1.3);
+|Web UI|
+:Keep token in memory;
+:GET /api/v1/accounts/me (Bearer);
+|API|
+|Database|
+:SELECT customer's accounts (primary);
+:INSERT audit event BALANCE_INQUIRY;
+|API|
+:200 accounts (balance, overdraftLimit, available);
+|Web UI|
+:Render Current card and Savings card
+(balance, overdraft limit, available);
+:GET recent transactions and show list;
+if (User FROZEN?) then (yes)
+  :Show frozen banner
+  (money movements disabled);
+else (no)
+endif
+|Customer|
+:View dashboard (target < 1.5 s, NFR 5.2);
+stop
+@enduml
