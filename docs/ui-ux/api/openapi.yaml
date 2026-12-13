@@ -1,0 +1,687 @@
+openapi: 3.0.3
+info:
+  title: Secure Banking Application API
+  version: 1.0.0
+  description: |
+    REST API of the Secure Banking Application (Milestone 3). The readable version,
+    with the error catalogue and the trace to the Milestone 2 modules, is
+    docs/ui-ux/5-api-contract.md.
+
+    - Every path is under /api/v1. Every endpoint except register, login and the two
+      MFA verify calls needs `Authorization: Bearer <accessToken>`.
+    - The access token lives 15 minutes and is re-issued while the session is active.
+      The front end keeps it in memory only, never in localStorage.
+    - Money-moving POSTs (transfers, deposit, withdraw) need an `Idempotency-Key` header
+      (UUID). The key is stored as `ledger.transactions.request_id` (UNIQUE).
+    - Every error uses the same `Error` body.
+    - "External" transfer means another customer's account in our bank, by its 10-digit
+      account number. Transfers to other banks need a payment network and are future scope.
+servers:
+  - url: http://localhost:3000/api/v1
+    description: Prototype v1.0 (Node.js + Express + SQLite)
+  - url: https://bank.example.com/api/v1
+    description: Production design (Milestone 2 architecture)
+tags:
+  - name: Auth
+    description: Auth Module (registration, login, MFA, logout)
+  - name: Accounts
+    description: Account Engine (balances)
+  - name: Transactions
+    description: Transaction Processor (transfers, deposits, withdrawals, history)
+  - name: Admin
+    description: ADMIN role (freeze, audit log read-only, parameters); every action is audited by the Audit Logger
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a customer and start MFA enrollment (CR-2)
+      operationId: register
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+            example:
+              fullName: Sara Ahmed
+              email: sara@demo.bank
+              phone: '+9647501234567'
+              password: Demo@1234
+              mfaMethod: TOTP
+      responses:
+        '201':
+          description: Customer created (status ACTIVE, MFA factor not verified yet)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RegisterResponse' }
+              example:
+                userId: 7b1d2c1e-3f4a-4b5c-8d6e-9f0a1b2c3d4e
+                mfaSetup:
+                  method: TOTP
+                  otpauthUri: otpauth://totp/DeltaBank:sara@demo.bank?secret=JBSWY3DPEHPK3PXP&issuer=DeltaBank
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /auth/mfa/enroll/verify:
+    post:
+      tags: [Auth]
+      summary: Confirm the first MFA code and finish registration
+      operationId: verifyMfaEnrollment
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MfaEnrollVerifyRequest' }
+            example: { userId: 7b1d2c1e-3f4a-4b5c-8d6e-9f0a1b2c3d4e, code: '123456' }
+      responses:
+        '200':
+          description: Factor verified; the customer is logged in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+              example: { accessToken: eyJhbGciOiJSUzI1NiJ9.example.signature, expiresIn: 900 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Check email and password (first factor, SR-1.1, SR-1.2)
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+            example: { email: sara@demo.bank, password: Demo@1234 }
+      responses:
+        '200':
+          description: Password correct; a short-lived mfaToken that can only call /auth/mfa/verify
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+              example: { mfaRequired: true, mfaToken: mfa.4f9c2e.example }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /auth/mfa/verify:
+    post:
+      tags: [Auth]
+      summary: Check the one-time code (second factor, SR-1.3) and open the session
+      operationId: verifyMfa
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MfaVerifyRequest' }
+            example: { mfaToken: mfa.4f9c2e.example, code: '123456' }
+      responses:
+        '200':
+          description: Session opened
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionResponse' }
+              example:
+                accessToken: eyJhbGciOiJSUzI1NiJ9.example.signature
+                expiresIn: 900
+                user: { userId: 7b1d2c1e-3f4a-4b5c-8d6e-9f0a1b2c3d4e, fullName: Sara Ahmed, role: CUSTOMER, status: ACTIVE }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: End the session (the token stops working at once)
+      operationId: logout
+      responses:
+        '204': { description: Logged out }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /accounts/me:
+    get:
+      tags: [Accounts]
+      summary: The caller's accounts and balances (UC-04, SR-3.3); audited as BALANCE_INQUIRY
+      operationId: getMyAccounts
+      responses:
+        '200':
+          description: The caller's accounts
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Account' }
+              example:
+                - { accountId: 1f0e4b2a-6c3d-4e5f-9a8b-7c6d5e4f3a21, accountNumber: '1000000001', type: CURRENT, balance: 1200.00, overdraftLimit: 500.00, available: 1700.00, currency: USD, status: ACTIVE }
+                - { accountId: 2a9b8c7d-1e2f-4a3b-8c5d-6e7f8a9b0c12, accountNumber: '1000000002', type: SAVINGS, balance: 3000.00, overdraftLimit: 0.00, available: 2900.00, currency: USD, status: ACTIVE }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /transfers:
+    post:
+      tags: [Transactions]
+      summary: Internal or external transfer, atomic (CR-1, SR-3.1)
+      description: |
+        One database transaction: both accounts change or neither. Rows are locked
+        in account_id order. Current: balance + overdraftLimit >= amount.
+        Savings: balance - amount >= 100.00. Other banks are not supported (future scope).
+      operationId: createTransfer
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransferRequest' }
+            examples:
+              internal:
+                summary: Current to own Savings
+                value: { fromAccountId: 1f0e4b2a-6c3d-4e5f-9a8b-7c6d5e4f3a21, toAccountId: 2a9b8c7d-1e2f-4a3b-8c5d-6e7f8a9b0c12, amount: 250.00, description: Monthly saving }
+              external:
+                summary: To another customer in our bank, by account number
+                value: { fromAccountId: 1f0e4b2a-6c3d-4e5f-9a8b-7c6d5e4f3a21, toAccountNumber: '1000000003', amount: 75.50 }
+      responses:
+        '201':
+          description: Transfer completed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TxReceipt' }
+              example:
+                transactionId: 9c3e6a1b-0d2f-4e5a-8b7c-1d2e3f4a5b6c
+                type: TRANSFER_INTERNAL
+                from: '1000000001'
+                to: '1000000002'
+                amount: 250.00
+                status: COMPLETED
+                createdAt: '2026-12-13T20:15:04Z'
+                balancesAfter: { from: 950.00, to: 3250.00 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /transactions/deposit:
+    post:
+      tags: [Transactions]
+      summary: Deposit into an own account (UC-05, SR-3.2; kept from Milestone 2)
+      operationId: deposit
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AmountRequest' }
+            example: { accountId: 1f0e4b2a-6c3d-4e5f-9a8b-7c6d5e4f3a21, amount: 100.00 }
+      responses:
+        '201':
+          description: Deposit completed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TxReceipt' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /transactions/withdraw:
+    post:
+      tags: [Transactions]
+      summary: Withdraw from an own account (UC-03, SR-3.1; kept from Milestone 2)
+      operationId: withdraw
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AmountRequest' }
+            example: { accountId: 1f0e4b2a-6c3d-4e5f-9a8b-7c6d5e4f3a21, amount: 40.00 }
+      responses:
+        '201':
+          description: Withdrawal completed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TxReceipt' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /transactions/history:
+    get:
+      tags: [Transactions]
+      summary: Transaction history of an own account, with filters
+      operationId: getHistory
+      parameters:
+        - { name: accountId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: type, in: query, schema: { $ref: '#/components/schemas/TxType' } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: One page of transactions, newest first
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /admin/users:
+    get:
+      tags: [Admin]
+      summary: Search customers by name, email or account number (ADMIN)
+      operationId: adminSearchUsers
+      parameters:
+        - { name: query, in: query, schema: { type: string, maxLength: 100 } }
+      responses:
+        '200':
+          description: Matching users
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /admin/users/{userId}/status:
+    patch:
+      tags: [Admin]
+      summary: Freeze or unfreeze a customer (ADMIN); audited as USER_FROZEN / USER_UNFROZEN
+      operationId: adminSetUserStatus
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StatusChangeRequest' }
+            example: { status: FROZEN, reason: Suspected card fraud reported by customer }
+      responses:
+        '200':
+          description: Status changed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /admin/audit-logs:
+    get:
+      tags: [Admin]
+      summary: Read and filter the audit log (ADMIN, AUDITOR). GET only; no endpoint edits or deletes audit rows
+      operationId: adminGetAuditLogs
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: transactionId, in: query, schema: { type: string, format: uuid } }
+        - { name: eventType, in: query, schema: { type: string, example: USER_FROZEN } }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: One page of audit rows, newest first
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditLogPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /admin/parameters:
+    get:
+      tags: [Admin]
+      summary: List system parameters (ADMIN)
+      operationId: adminListParameters
+      responses:
+        '200':
+          description: All parameters
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Parameter' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /admin/parameters/{key}:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+          enum: [OVERDRAFT_LIMIT_DEFAULT, SAVINGS_MIN_BALANCE, SAVINGS_INTEREST_RATE, MAX_FAILED_LOGINS, LOCKOUT_MINUTES, SESSION_IDLE_MINUTES]
+    get:
+      tags: [Admin]
+      summary: Read one parameter (ADMIN)
+      operationId: adminGetParameter
+      responses:
+        '200':
+          description: The parameter
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Parameter' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Admin]
+      summary: Change one parameter (ADMIN); audited as PARAMETER_CHANGED
+      operationId: adminSetParameter
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ParameterUpdate' }
+            example: { value: '400.00' }
+      responses:
+        '200':
+          description: Parameter changed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Parameter' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: RS256 access token, 15 minutes, re-issued while the session is active. Kept in memory only by the front end.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID made by the client once per money movement. A repeat returns 409 ERR_DUPLICATE_REQUEST and moves no money.
+      schema: { type: string, format: uuid }
+      example: 3f2c8a10-6b1e-4c2d-9e7f-0a1b2c3d4e5f
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    Size:
+      name: size
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  responses:
+    BadRequest:
+      description: ERR_VALIDATION, ERR_WEAK_PASSWORD, ERR_INVALID_AMOUNT, ERR_INSUFFICIENT_FUNDS, ERR_SAME_ACCOUNT
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: ERR_INSUFFICIENT_FUNDS, message: Amount exceeds your balance plus overdraft limit., requestId: 3f2c8a10-6b1e-4c2d-9e7f-0a1b2c3d4e5f }
+    Unauthorized:
+      description: ERR_INVALID_CREDENTIALS, ERR_INVALID_MFA, ERR_SESSION_EXPIRED (missing, invalid or expired token)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: ERR_SESSION_EXPIRED, message: Your session has ended. Please log in again., requestId: 5d1e... }
+    Forbidden:
+      description: ERR_ACCOUNT_LOCKED, ERR_ACCOUNT_FROZEN, ERR_FORBIDDEN (wrong role or not the owner)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: ERR_ACCOUNT_FROZEN, message: Your account is frozen. Please contact the bank., requestId: 6e2f... }
+    NotFound:
+      description: ERR_ACCOUNT_NOT_FOUND, ERR_NOT_FOUND
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: ERR_ACCOUNT_NOT_FOUND, message: No account with that number., requestId: 7a3b... }
+    Conflict:
+      description: ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_STATUS_UNCHANGED
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: ERR_DUPLICATE_REQUEST, message: This request was already processed., requestId: 8b4c... }
+    TooManyRequests:
+      description: ERR_RATE_LIMITED
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalError:
+      description: ERR_INTERNAL (nothing was changed; the transaction was rolled back)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: ERR_INTERNAL, message: Something went wrong. No money was moved., requestId: 9c5d... }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, requestId]
+          properties:
+            code:
+              type: string
+              enum: [ERR_VALIDATION, ERR_WEAK_PASSWORD, ERR_INVALID_AMOUNT, ERR_INSUFFICIENT_FUNDS, ERR_SAME_ACCOUNT,
+                     ERR_INVALID_CREDENTIALS, ERR_INVALID_MFA, ERR_SESSION_EXPIRED,
+                     ERR_ACCOUNT_LOCKED, ERR_ACCOUNT_FROZEN, ERR_FORBIDDEN,
+                     ERR_ACCOUNT_NOT_FOUND, ERR_NOT_FOUND,
+                     ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_STATUS_UNCHANGED,
+                     ERR_RATE_LIMITED, ERR_INTERNAL, ERR_SERVICE_UNAVAILABLE]
+            message: { type: string, description: Safe text for the user; never a stack trace }
+            requestId: { type: string, description: Correlates with the server log and audit trail }
+    Money:
+      type: number
+      format: double
+      multipleOf: 0.01
+      description: Two decimal places; stored as DECIMAL(15,2)
+    Role:
+      type: string
+      enum: [CUSTOMER, ADMIN, AUDITOR]
+    UserStatus:
+      type: string
+      enum: [ACTIVE, LOCKED, FROZEN]
+    TxType:
+      type: string
+      enum: [DEPOSIT, WITHDRAWAL, TRANSFER_INTERNAL, TRANSFER_EXTERNAL, INTEREST]
+    RegisterRequest:
+      type: object
+      required: [fullName, email, phone, password]
+      properties:
+        fullName: { type: string, maxLength: 100 }
+        email: { type: string, format: email, maxLength: 254 }
+        phone: { type: string, maxLength: 20, pattern: '^\+[0-9]{8,15}$' }
+        password: { type: string, format: password, minLength: 8, description: 'At least 8 characters with upper case, lower case, digit and symbol' }
+        mfaMethod: { type: string, enum: [TOTP, SMS], default: TOTP }
+    RegisterResponse:
+      type: object
+      required: [userId, mfaSetup]
+      properties:
+        userId: { type: string, format: uuid }
+        mfaSetup:
+          type: object
+          properties:
+            method: { type: string, enum: [TOTP, SMS] }
+            otpauthUri: { type: string, nullable: true, description: 'For TOTP, shown as a QR code; null for SMS' }
+    MfaEnrollVerifyRequest:
+      type: object
+      required: [userId, code]
+      properties:
+        userId: { type: string, format: uuid }
+        code: { type: string, pattern: '^[0-9]{6}$' }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password }
+    LoginResponse:
+      type: object
+      required: [mfaRequired, mfaToken]
+      properties:
+        mfaRequired: { type: boolean, example: true }
+        mfaToken: { type: string, description: 'Valid 5 minutes, only for /auth/mfa/verify' }
+    MfaVerifyRequest:
+      type: object
+      required: [mfaToken, code]
+      properties:
+        mfaToken: { type: string }
+        code: { type: string, pattern: '^[0-9]{6}$' }
+    TokenResponse:
+      type: object
+      required: [accessToken, expiresIn]
+      properties:
+        accessToken: { type: string }
+        expiresIn: { type: integer, description: Seconds, example: 900 }
+    SessionResponse:
+      allOf:
+        - $ref: '#/components/schemas/TokenResponse'
+        - type: object
+          required: [user]
+          properties:
+            user: { $ref: '#/components/schemas/User' }
+    User:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        fullName: { type: string }
+        email: { type: string, format: email }
+        role: { $ref: '#/components/schemas/Role' }
+        status: { $ref: '#/components/schemas/UserStatus' }
+    Account:
+      type: object
+      properties:
+        accountId: { type: string, format: uuid }
+        accountNumber: { type: string, pattern: '^[0-9]{10}$' }
+        type: { type: string, enum: [CURRENT, SAVINGS] }
+        balance: { $ref: '#/components/schemas/Money' }
+        overdraftLimit: { $ref: '#/components/schemas/Money' }
+        available: { allOf: [ { $ref: '#/components/schemas/Money' } ], description: 'Current: balance + overdraftLimit. Savings: balance - 100.00' }
+        currency: { type: string, example: USD }
+        status: { type: string, enum: [ACTIVE, FROZEN, CLOSED] }
+    TransferRequest:
+      type: object
+      description: Give toAccountId (own account, internal) or toAccountNumber (another customer in our bank, external), not both.
+      required: [fromAccountId, amount]
+      properties:
+        fromAccountId: { type: string, format: uuid }
+        toAccountId: { type: string, format: uuid }
+        toAccountNumber: { type: string, pattern: '^[0-9]{10}$' }
+        amount: { allOf: [ { $ref: '#/components/schemas/Money' } ], minimum: 0.01 }
+        description: { type: string, maxLength: 140 }
+    AmountRequest:
+      type: object
+      required: [accountId, amount]
+      properties:
+        accountId: { type: string, format: uuid }
+        amount: { allOf: [ { $ref: '#/components/schemas/Money' } ], minimum: 0.01 }
+    TxReceipt:
+      type: object
+      required: [transactionId, type, amount, status, createdAt]
+      properties:
+        transactionId: { type: string, format: uuid }
+        type: { $ref: '#/components/schemas/TxType' }
+        from: { type: string, nullable: true, description: Source account number (null for deposits) }
+        to: { type: string, nullable: true, description: Target account number (null for withdrawals) }
+        amount: { $ref: '#/components/schemas/Money' }
+        status: { type: string, enum: [PENDING, COMPLETED, FAILED] }
+        createdAt: { type: string, format: date-time }
+        balancesAfter:
+          type: object
+          description: New balances of the caller's own accounts involved (another customer's balance is never shown)
+          properties:
+            from: { $ref: '#/components/schemas/Money' }
+            to: { $ref: '#/components/schemas/Money' }
+    TransactionPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/TxReceipt' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+    AuditLog:
+      type: object
+      properties:
+        logId: { type: integer, format: int64 }
+        eventId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        loggedAt: { type: string, format: date-time }
+        actorUserId: { type: string, format: uuid, nullable: true }
+        eventType: { type: string, example: TRANSFER }
+        accountId: { type: string, format: uuid, nullable: true }
+        transactionId: { type: string, format: uuid, nullable: true }
+        amount: { allOf: [ { $ref: '#/components/schemas/Money' } ], nullable: true }
+        result: { type: string, example: SUCCESS }
+        ipAddress: { type: string }
+    AuditLogPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AuditLog' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+    StatusChangeRequest:
+      type: object
+      required: [status, reason]
+      properties:
+        status: { type: string, enum: [FROZEN, ACTIVE] }
+        reason: { type: string, minLength: 3, maxLength: 200 }
+    Parameter:
+      type: object
+      properties:
+        key: { type: string, example: OVERDRAFT_LIMIT_DEFAULT }
+        value: { type: string, example: '500.00' }
+        description: { type: string }
+        updatedBy: { type: string, format: uuid, nullable: true }
+        updatedAt: { type: string, format: date-time }
+    ParameterUpdate:
+      type: object
+      required: [value]
+      properties:
+        value: { type: string, maxLength: 100 }
