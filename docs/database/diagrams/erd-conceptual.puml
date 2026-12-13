@@ -1,0 +1,38 @@
+@startuml erd-conceptual
+!pragma layout smetana
+' Conceptual data model: entities and relationships only (Crow's Foot notation)
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontName Arial
+skinparam entity {
+  BackgroundColor #F5F8FC
+  BorderColor #1F3A5F
+}
+title Secure Banking Application: Conceptual ERD (Milestone 3)
+
+entity "User" as USER
+entity "MFA Factor" as MFA
+entity "Account" as ACC
+entity "Transaction" as TX
+entity "Audit Log Entry" as AUD
+entity "System Parameter" as PARAM
+
+USER ||--o{ MFA : "enrolls"
+USER ||--o{ ACC : "owns"
+ACC |o--o{ TX : "is source of"
+ACC |o--o{ TX : "is target of"
+USER ||--o{ TX : "initiates"
+USER |o--o{ AUD : "performs (actor)"
+ACC |o--o{ AUD : "is subject of"
+TX |o--o{ AUD : "is recorded by"
+USER |o--o{ PARAM : "last updated"
+
+note bottom of TX
+  Account M:N Account: an account can send money to many
+  accounts and receive from many. The Transaction entity
+  resolves this many-to-many relationship (CR-1 transfers).
+end note
+@enduml
