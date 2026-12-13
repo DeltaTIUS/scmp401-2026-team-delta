@@ -1,0 +1,149 @@
+// UI helpers: element builder, money format, error banners, accessible modals.
+// All text is added as text nodes (never innerHTML), so data from the server
+// cannot inject HTML or scripts (XSS defence, M2 section 4.2).
+
+export function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === false || value === null || value === undefined) continue;
+    if (key.startsWith('on') && typeof value === 'function') el.addEventListener(key.slice(2), value);
+    else if (key === 'class') el.className = value;
+    else if (key === 'dataset') Object.assign(el.dataset, value);
+    else if (value === true) el.setAttribute(key, '');
+    else el.setAttribute(key, value);
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return el;
+}
+
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+export const money = (n) => usd.format(n);
+export const dateTime = (iso) => new Date(iso).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
+export const formatAccountNumber = (n) => `${n.slice(0, 4)} ${n.slice(4, 8)} ${n.slice(8)}`;
+export const shortId = (id) => (id ? `${id.slice(0, 8)}…` : '');
+
+export const TYPE_LABELS = {
+  DEPOSIT: 'Deposit',
+  WITHDRAWAL: 'Withdrawal',
+  TRANSFER_INTERNAL: 'Transfer (own accounts)',
+  TRANSFER_EXTERNAL: 'Transfer (other customer)',
+  INTEREST: 'Interest',
+};
+
+// ---------- Banners (role="alert" so screen readers announce them) ----------
+
+const bannerRegion = () => document.getElementById('banner-region');
+
+export function clearBanners() {
+  bannerRegion().replaceChildren();
+}
+
+// kind: 'error' | 'warning' | 'success' | 'info'
+export function showBanner(kind, message, code = null) {
+  const icons = { error: '⛔', warning: '⚠', success: '✓', info: 'ℹ' };
+  const banner = h('div', { class: `banner banner-${kind}`, role: kind === 'error' ? 'alert' : 'status' },
+    h('span', { class: 'banner-icon', 'aria-hidden': 'true' }, icons[kind]),
+    h('p', { class: 'banner-text' }, code ? h('strong', { class: 'banner-code' }, code) : null, code ? ' ' : null, message),
+    h('button', { class: 'banner-close', type: 'button', 'aria-label': 'Dismiss message', onclick: () => banner.remove() }, '×'));
+  bannerRegion().replaceChildren(banner);
+  return banner;
+}
+
+export function showError(err) {
+  showBanner('error', err.message || 'Something went wrong.', err.code || 'ERR_INTERNAL');
+}
+
+// ---------- Form fields with labels, hints and inline errors ----------
+
+let fieldCounter = 0;
+export function field({ label, input, hint = null }) {
+  const id = input.id || `f${++fieldCounter}`;
+  input.id = id;
+  const hintEl = hint ? h('p', { class: 'field-hint', id: `${id}-hint` }, hint) : null;
+  const errorEl = h('p', { class: 'field-error', id: `${id}-error`, hidden: true });
+  input.setAttribute('aria-describedby', [hintEl && hintEl.id, errorEl.id].filter(Boolean).join(' '));
+  const wrapper = h('div', { class: 'field' }, h('label', { for: id }, label), input, hintEl, errorEl);
+  wrapper.setError = (message) => {
+    errorEl.textContent = message || '';
+    errorEl.hidden = !message;
+    if (message) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  };
+  return wrapper;
+}
+
+// ---------- Modal dialog: focus trap, Esc to cancel, focus returns afterwards ----------
+
+/**
+ * Opens a modal and resolves with the value of the button pressed (or null on Esc / Cancel).
+ * tone: 'neutral' | 'warning' | 'danger' | 'error'
+ */
+export function openModal({ title, body, tone = 'neutral', code = null, actions, onConfirm = null }) {
+  return new Promise((resolve) => {
+    const previousFocus = document.activeElement;
+    const titleId = `modal-title-${Date.now()}`;
+    const descId = `${titleId}-desc`;
+
+    const close = (value) => {
+      document.removeEventListener('keydown', onKey, true);
+      overlay.remove();
+      document.getElementById('app').removeAttribute('aria-hidden');
+      if (previousFocus && previousFocus.focus) previousFocus.focus();
+      resolve(value);
+    };
+
+    const buttons = actions.map((a) => h('button', {
+      type: 'button',
+      class: `btn btn-${a.kind || 'secondary'}`,
+      onclick: async (e) => {
+        if (a.value !== null && onConfirm) {
+          const ok = await onConfirm(a.value, e.currentTarget);
+          if (ok === false) return;
+        }
+        close(a.value);
+      },
+    }, a.label));
+
+    const icons = { warning: '⚠', danger: '⚠', error: '⛔', neutral: 'ℹ' };
+    const dialog = h('div', {
+      class: `modal modal-${tone}`,
+      role: tone === 'neutral' ? 'dialog' : 'alertdialog',
+      'aria-modal': 'true',
+      'aria-labelledby': titleId,
+      'aria-describedby': descId,
+    },
+    h('div', { class: 'modal-header' },
+      h('span', { class: 'modal-icon', 'aria-hidden': 'true' }, icons[tone]),
+      h('h2', { id: titleId }, title)),
+    code ? h('p', { class: 'modal-code' }, h('strong', {}, code)) : null,
+    h('div', { class: 'modal-body', id: descId }, body),
+    h('div', { class: 'modal-actions' }, buttons));
+
+    const overlay = h('div', { class: 'modal-overlay' }, dialog);
+
+    function onKey(e) {
+      if (e.key === 'Escape') { e.preventDefault(); close(null); return; }
+      if (e.key !== 'Tab') return;
+      const focusable = [...dialog.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
+        .filter((el) => !el.disabled);
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+
+    document.body.append(overlay);
+    document.getElementById('app').setAttribute('aria-hidden', 'true');
+    document.addEventListener('keydown', onKey, true);
+    // Focus the first input if there is one, otherwise the safe (first) button.
+    (dialog.querySelector('input, textarea, select') || buttons[0]).focus();
+  });
+}
+
+export function statusBadge(status) {
+  const kind = { ACTIVE: 'ok', COMPLETED: 'ok', SUCCESS: 'ok', FROZEN: 'bad', FAILED: 'bad', LOCKED: 'warn', PENDING: 'warn', CLOSED: 'muted' }[status] || 'muted';
+  return h('span', { class: `badge badge-${kind}` }, status);
+}

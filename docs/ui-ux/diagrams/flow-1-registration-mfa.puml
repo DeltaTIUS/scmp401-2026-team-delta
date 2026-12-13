@@ -1,0 +1,68 @@
+@startuml flow-1-registration-mfa
+title Flow 1: Registration and MFA enrollment (CR-2, UR-1)
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontName Arial
+
+|Customer|
+start
+:Open Register screen;
+:Enter name, email, phone, password;
+:Choose second factor (TOTP default, or SMS);
+|Web UI|
+:Client-side check: required fields,
+email format, password policy hint;
+if (Form valid?) then (no)
+  :Show inline field errors;
+  stop
+else (yes)
+endif
+:POST /api/v1/auth/register;
+|API|
+if (Password meets policy?) then (no)
+  :400 ERR_WEAK_PASSWORD;
+  |Web UI|
+  :Show error banner;
+  stop
+else (yes)
+endif
+|Database|
+if (Email already registered?) then (yes)
+  |API|
+  :409 ERR_EMAIL_TAKEN;
+  |Web UI|
+  :Show error banner;
+  stop
+else (no)
+endif
+|API|
+:Hash password with BCrypt, cost 12 (SR-1.1);
+|Database|
+:INSERT auth.users (role CUSTOMER, status ACTIVE);
+:INSERT auth.mfa_factors (is_verified = false);
+|API|
+:201 {userId, mfaSetup};
+|Web UI|
+:Show MFA enrollment screen
+(TOTP: QR code / SMS: code sent);
+|Customer|
+:Enter 6-digit code;
+|Web UI|
+:POST /api/v1/auth/mfa/enroll/verify;
+|API|
+if (Code valid?) then (no)
+  :401 ERR_INVALID_MFA;
+  |Web UI|
+  :Show error banner, allow retry;
+  stop
+else (yes)
+endif
+|Database|
+:UPDATE mfa_factors SET is_verified = true;
+:INSERT audit event (outbox, same transaction);
+|API|
+:200 {accessToken, expiresIn} (JWT, 15 min);
+|Web UI|
+:Keep token in memory, open Dashboard;
+stop
+@enduml

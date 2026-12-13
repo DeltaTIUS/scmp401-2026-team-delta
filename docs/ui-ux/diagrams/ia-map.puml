@@ -1,0 +1,65 @@
+@startuml ia-map
+title Information Architecture: navigation across authentication states
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontName Arial
+skinparam packageStyle rectangle
+skinparam ArrowColor #444444
+left to right direction
+
+package "Public (no token)" as PUB #F2F2F2 {
+  rectangle "Login" as LOGIN
+  rectangle "Register\n(name, email, phone,\npassword, MFA method)" as REG
+}
+
+package "Pre-MFA (short-lived mfaToken only)" as PRE #FFF4D6 {
+  rectangle "2FA prompt\n(6-digit code)" as MFA
+  rectangle "MFA enrollment\n(TOTP QR code or SMS)" as ENROLL
+}
+
+package "Customer (role CUSTOMER, Bearer JWT)" as CUST #E3F0FF {
+  rectangle "Dashboard\nCurrent + Savings cards,\nrecent transactions,\nfrozen banner state" as DASH
+  rectangle "Transfer form" as TRF
+  rectangle "Overdraft warning modal" as WARN
+  rectangle "ERR_INSUFFICIENT_FUNDS\nerror modal" as ERRM
+  rectangle "Receipt" as RCPT
+  rectangle "Transaction history\n(filters)" as HIST
+  rectangle "Profile / Logout" as PROF
+}
+
+package "Admin (role ADMIN, Bearer JWT)" as ADM #E6F5E6 {
+  rectangle "Admin: Users\n(freeze confirmation modal)" as AUSERS
+  rectangle "Admin: Audit Log\n(read-only, filters)" as AAUDIT
+  rectangle "Admin: Parameters\n(change confirmation modal)" as APARAM
+}
+
+LOGIN --> MFA : password OK
+LOGIN --> REG : "Create account"
+REG --> ENROLL : 201 registered
+ENROLL --> DASH : code verified
+MFA --> DASH : code verified,\nrole CUSTOMER
+MFA --> AUSERS : code verified,\nrole ADMIN
+DASH --> TRF
+DASH --> HIST
+DASH --> PROF
+TRF --> WARN : uses overdraft
+TRF --> ERRM : amount > balance + $500
+WARN --> RCPT : confirmed
+TRF --> RCPT : within balance
+AUSERS --> AAUDIT
+AUSERS --> APARAM
+
+note bottom of PROF
+  Logout, or 15 minutes idle (NFR 5.1),
+  ends the session and returns to Login.
+  No account data is reachable before
+  the second factor is verified.
+end note
+
+note bottom of ADM
+  AUDITOR role: read-only audit access,
+  no screens in this milestone.
+  A CUSTOMER calling an admin endpoint
+  gets 403 ERR_FORBIDDEN.
+end note
+@enduml
