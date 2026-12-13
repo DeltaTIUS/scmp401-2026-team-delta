@@ -48,7 +48,7 @@ if (Both accounts exist and ACTIVE,\nowner OK, user not FROZEN?) then (no)
   |Database|
   :ROLLBACK;
   |API|
-  :403 ERR_ACCOUNT_FROZEN /
+  :403 ERR_ACCOUNT_FROZEN or
   404 ERR_ACCOUNT_NOT_FOUND;
   |Web UI|
   :Show error banner;
