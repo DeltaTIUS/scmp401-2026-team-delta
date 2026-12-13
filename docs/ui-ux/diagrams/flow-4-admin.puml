@@ -1,0 +1,95 @@
+@startuml flow-4-admin
+title Flow 4: Admin freeze/unfreeze, audit filter, parameters (CR-3)
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontName Arial
+
+|Admin|
+|Web UI|
+|API|
+|Database|
+
+|Admin|
+start
+:Log in with password + 2FA (as Flow 2);
+|API|
+if (role = ADMIN?) then (no)
+  :403 ERR_FORBIDDEN;
+  stop
+else (yes)
+endif
+|Web UI|
+:Open admin console;
+
+|Admin|
+:Task A: freeze or unfreeze a customer;
+|Web UI|
+:GET /api/v1/admin/users?query, show list;
+|Admin|
+:Select customer, click Freeze or Unfreeze;
+|Web UI|
+:Confirmation modal with required reason;
+|Admin|
+if (Confirm?) then (no)
+  :Cancel, back to list;
+else (yes)
+  |Web UI|
+  :PATCH /api/v1/admin/users/{userId}/status;
+  |API|
+  if (Already in that state?) then (yes)
+    :409 conflict, show banner;
+  else (no)
+    |Database|
+    :UPDATE auth.users status
+    + audit event (admin, reason);
+    |Web UI|
+    :Success banner (frozen customer:
+    money movements get 403 ERR_ACCOUNT_FROZEN);
+  endif
+endif
+
+|Admin|
+:Task B: filter the audit log;
+:Set time range, transaction ID, event type;
+|Web UI|
+:GET /api/v1/admin/audit-logs?from&to&transactionId&eventType;
+|API|
+if (Filters valid?) then (no)
+  :400 ERR_VALIDATION, show banner;
+else (yes)
+  |Database|
+  :SELECT from audit.audit_logs
+  (read-only, indexed, paged);
+  |Web UI|
+  :Show results table
+  (no edit or delete actions);
+endif
+
+|Admin|
+:Task C: change a system parameter;
+|Web UI|
+:GET /api/v1/admin/parameters, show values;
+|Admin|
+:Edit one value;
+|Web UI|
+:Confirmation modal (old value -> new value);
+|Admin|
+if (Confirm?) then (no)
+  :Cancel, keep old value;
+else (yes)
+  |Web UI|
+  :PUT /api/v1/admin/parameters/{key};
+  |API|
+  if (Value in allowed range?) then (no)
+    :400 ERR_VALIDATION, show banner;
+  else (yes)
+    |Database|
+    :UPDATE config.system_parameters
+    (updated_by, updated_at) + audit event;
+    |Web UI|
+    :Show updated value;
+  endif
+endif
+|Admin|
+stop
+@enduml
