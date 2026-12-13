@@ -27,9 +27,9 @@ This section is the contract between the web front end and the back end. Both si
 | POST | `/auth/mfa/verify` | public (needs `mfaToken`) | One-time code, second factor (SR-1.3); opens the session | 200 | 400, 401, 429 |
 | POST | `/auth/logout` | any | End the session | 204 | 401 |
 | GET | `/accounts/me` | CUSTOMER | Own accounts, balances and overdraft (UC-04) | 200 | 401, 403 |
-| POST | `/transfers` | CUSTOMER | Atomic internal or external transfer (CR-1) | 201 | 400, 401, 403, 404, 409, 500 |
-| POST | `/transactions/deposit` | CUSTOMER | Deposit (UC-05, from M2) | 201 | 400, 401, 403, 404, 409, 500 |
-| POST | `/transactions/withdraw` | CUSTOMER | Withdrawal (UC-03, from M2) | 201 | 400, 401, 403, 404, 409, 500 |
+| POST | `/transfers` | CUSTOMER | Atomic internal or external transfer (CR-1) | 201 | 400, 401, 403, 404, 409, 500, 503 |
+| POST | `/transactions/deposit` | CUSTOMER | Deposit (UC-05, from M2) | 201 | 400, 401, 403, 404, 409, 500, 503 |
+| POST | `/transactions/withdraw` | CUSTOMER | Withdrawal (UC-03, from M2) | 201 | 400, 401, 403, 404, 409, 500, 503 |
 | GET | `/transactions/history` | CUSTOMER | Paginated history with filters | 200 | 400, 401, 403, 404 |
 | GET | `/admin/users?query` | ADMIN | Search customers | 200 | 401, 403 |
 | PATCH | `/admin/users/{userId}/status` | ADMIN | Freeze or unfreeze a customer (CR-3) | 200 | 400, 401, 403, 404, 409 |
@@ -100,7 +100,8 @@ Response `200 OK`:
 
 | Status | Code | When |
 |---|---|---|
-| 401 | `ERR_SESSION_EXPIRED` | Token missing, invalid, expired, or the session ended (15 minutes idle or logout) |
+| 401 | `ERR_UNAUTHORIZED` | Token missing or invalid |
+| 401 | `ERR_SESSION_EXPIRED` | Token expired, or the session ended (15 minutes idle or logout) |
 | 403 | `ERR_FORBIDDEN` | The caller is not a `CUSTOMER` (for example an ADMIN token) |
 
 ### POST /api/v1/transfers
@@ -134,11 +135,14 @@ Response `201 Created` (TxReceipt):
   "amount": 250.00,
   "status": "COMPLETED",
   "createdAt": "2026-12-13T20:15:04Z",
-  "balancesAfter": { "from": 950.00, "to": 3250.00 }
+  "balancesAfter": [
+    { "accountId": "1f0e4b2a-...", "accountNumber": "1000000001", "balance": 950.00 },
+    { "accountId": "2a9b8c7d-...", "accountNumber": "1000000002", "balance": 3250.00 }
+  ]
 }
 ```
 
-For an external transfer `type` is `TRANSFER_EXTERNAL` and `balancesAfter.to` is left out: a customer never sees another customer's balance.
+`balancesAfter` lists only the caller's own accounts. For an external transfer `type` is `TRANSFER_EXTERNAL` and only the source account is listed: a customer never sees another customer's balance.
 
 What the server does (M3 database section 4, the atomic transfer):
 
@@ -157,10 +161,10 @@ What the server does (M3 database section 4, the atomic transfer):
 | 400 | `ERR_INSUFFICIENT_FUNDS` | Current: amount > balance + overdraft limit. Savings: balance − amount < $100.00 |
 | 401 | `ERR_SESSION_EXPIRED` | No valid session |
 | 403 | `ERR_ACCOUNT_FROZEN` | The customer, or the source or target account, is frozen |
-| 403 | `ERR_FORBIDDEN` | The source account belongs to someone else |
-| 404 | `ERR_ACCOUNT_NOT_FOUND` | No account with that ID or account number |
+| 404 | `ERR_ACCOUNT_NOT_FOUND` | No account with that ID or account number, or the source account is not the caller's (404, not 403, so the response does not reveal that the account exists) |
 | 409 | `ERR_DUPLICATE_REQUEST` | The same `Idempotency-Key` was already used (for example a double click on Send) |
-| 500 | `ERR_INTERNAL` | Unexpected failure, including a lock wait over 3 s; the transaction was rolled back and no money moved |
+| 500 | `ERR_INTERNAL` | Unexpected failure; the transaction was rolled back and no money moved |
+| 503 | `ERR_SERVICE_UNAVAILABLE` | The account rows stayed locked for more than 3 s (`lock_timeout`); rolled back, safe to retry with the same key |
 
 `ERR_INSUFFICIENT_FUNDS` is **400**, as in the brief's table. Milestone 2 used 422; this is a recorded change.
 
@@ -196,8 +200,7 @@ The query uses the indexes `transactions(source_account_id, created_at)` and `tr
 |---|---|---|
 | 400 | `ERR_VALIDATION` | Bad date, unknown type, `size` over 100, `from` after `to` |
 | 401 | `ERR_SESSION_EXPIRED` | No valid session |
-| 403 | `ERR_FORBIDDEN` | The account belongs to someone else |
-| 404 | `ERR_ACCOUNT_NOT_FOUND` | No such account |
+| 404 | `ERR_ACCOUNT_NOT_FOUND` | No such account, or it is not the caller's |
 
 ## 5.4 Error body and error code catalogue
 
@@ -224,18 +227,22 @@ The front end decides what to show from `code`, never from `message`. `requestId
 | 400 | `ERR_INSUFFICIENT_FUNDS` | Over balance + overdraft (Current) or below $100 (Savings) | Error modal |
 | 401 | `ERR_INVALID_CREDENTIALS` | Wrong email or password | Generic message on the login form |
 | 401 | `ERR_INVALID_MFA` | Wrong or expired one-time code | Message on the MFA prompt |
-| 401 | `ERR_SESSION_EXPIRED` | No valid session | Back to login |
+| 401 | `ERR_UNAUTHORIZED` | Token missing or invalid | Back to login |
+| 401 | `ERR_SESSION_EXPIRED` | Session expired | Back to login |
 | 403 | `ERR_ACCOUNT_LOCKED` | Locked for 15 minutes after 3 failures | Lock message |
 | 403 | `ERR_ACCOUNT_FROZEN` | Frozen by an admin; no money movement | Frozen banner |
-| 403 | `ERR_FORBIDDEN` | Wrong role, or not the owner | Generic "not allowed" |
-| 404 | `ERR_ACCOUNT_NOT_FOUND` | No such account | Mark the target field |
-| 404 | `ERR_NOT_FOUND` | No such user or parameter (admin) | Banner |
+| 403 | `ERR_FORBIDDEN` | Wrong role | Generic "not allowed" |
+| 404 | `ERR_ACCOUNT_NOT_FOUND` | No such account, or not the caller's | Mark the field |
+| 404 | `ERR_USER_NOT_FOUND` | No such user (admin) | Banner |
+| 404 | `ERR_PARAMETER_NOT_FOUND` | No such parameter (admin) | Banner |
+| 404 | `ERR_NOT_FOUND` | No such endpoint | Banner |
 | 409 | `ERR_DUPLICATE_REQUEST` | `Idempotency-Key` already used | Show the first receipt or "already sent" |
 | 409 | `ERR_EMAIL_TAKEN` | Email already registered | Mark the email field |
-| 409 | `ERR_STATUS_UNCHANGED` | Freeze an already frozen user (or unfreeze an active one) | Banner |
+| 409 | `ERR_PHONE_TAKEN` | Phone number already registered | Mark the phone field |
+| 409 | `ERR_ALREADY_IN_STATE` | Freeze an already frozen user (or unfreeze an active one) | Banner |
 | 429 | `ERR_RATE_LIMITED` | Too many requests | "Try again in a minute" |
 | 500 | `ERR_INTERNAL` | Unexpected failure; nothing was changed | "Something went wrong. No money was moved." |
-| 503 | `ERR_SERVICE_UNAVAILABLE` | A dependency is down (for example the SMS gateway) | "Try again later" |
+| 503 | `ERR_SERVICE_UNAVAILABLE` | Busy (lock wait over 3 s) or a dependency is down (for example the SMS gateway); nothing was changed | "Try again later" |
 
 ## 5.5 Authentication flow (mfaToken → accessToken)
 
@@ -245,7 +252,7 @@ The front end decides what to show from `code`, never from `message`. `requestId
 4. The UI keeps `accessToken` in memory and sends it as `Authorization: Bearer ...` on every call. While the customer is active, the server re-issues the token; after 15 minutes without a request the session ends and the next call gets `401 ERR_SESSION_EXPIRED`.
 5. `POST /auth/logout` ends the session at once on the server, so the token stops working even before it expires.
 
-Registration works the same way: `POST /auth/register` → `201 {userId, mfaSetup}` (for TOTP the UI shows `otpauthUri` as a QR code) → `POST /auth/mfa/enroll/verify` with the first code → `200 {accessToken, expiresIn}`.
+Registration works the same way: `POST /auth/register` → `201 {userId, mfaSetup, mfaToken}` (for TOTP the UI shows `otpauthUri` as a QR code) → `POST /auth/mfa/enroll/verify` with that `mfaToken` and the first code → `200 {accessToken, expiresIn}`. The enrollment `mfaToken` is what proves the caller just registered; a bare `userId` would let anyone guess codes for any user.
 
 In the prototype the MFA step is a mock: the code is always `123456`.
 
