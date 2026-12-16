@@ -2,7 +2,7 @@
 
 import { api, session } from './api.js';
 import {
-  h, field, money, dateTime, formatAccountNumber, shortId, TYPE_LABELS,
+  h, field, money, dateTime, dayStart, dayEnd, formatAccountNumber, shortId, TYPE_LABELS,
   showBanner, showError, clearBanners, openModal, statusBadge,
 } from './ui.js';
 
@@ -53,11 +53,11 @@ function transactionTable(items, { caption, showId = false }) {
           .filter(Boolean).map((c) => h('th', { scope: 'col' }, c)))),
       h('tbody', {}, items.map((t) => h('tr', {},
         h('td', {}, dateTime(t.createdAt)),
-        h('td', {}, TYPE_LABELS[t.type] || t.type, t.note ? h('span', { class: 'note' }, t.note) : null),
+        h('td', {}, TYPE_LABELS[t.type] || t.type),
         h('td', {}, t.from ? formatAccountNumber(t.from) : '—'),
         h('td', {}, t.to ? formatAccountNumber(t.to) : '—'),
-        h('td', { class: `num ${t.direction === 'DEBIT' ? 'debit' : t.direction === 'CREDIT' ? 'credit' : ''}` },
-          t.direction === 'DEBIT' ? '− ' : t.direction === 'CREDIT' ? '+ ' : '⇄ ', money(t.amount)),
+        h('td', { class: `num ${t.direction === 'OUT' ? 'debit' : t.direction === 'IN' ? 'credit' : ''}` },
+          t.direction === 'OUT' ? '− ' : t.direction === 'IN' ? '+ ' : '⇄ ', money(t.amount)),
         h('td', {}, statusBadge(t.status), t.failureCode ? h('span', { class: 'note' }, t.failureCode) : null),
         showId ? h('td', {}, h('code', { title: t.transactionId }, shortId(t.transactionId))) : null)))));
 }
@@ -217,7 +217,7 @@ export function transferView({ go }) {
               fromAccountId: src.accountId,
               ...(toOwn.checked ? { toAccountId: target.accountId } : { toAccountNumber: target.accountNumber }),
               amount: value,
-              note: note.value.trim() || undefined,
+              description: note.value.trim() || undefined,
             }, idempotencyKey);
           } catch (err) {
             failure = err;
@@ -286,7 +286,7 @@ export function receiptView({ go }) {
     ['From', formatAccountNumber(r.from)],
     ['To', formatAccountNumber(r.to)],
     ['Amount', h('strong', {}, money(r.amount))],
-    ['Reference', r.note || '—'],
+    ['Reference', r.description || '—'],
     ['Status', statusBadge(r.status)],
     ...(Array.isArray(r.balancesAfter) ? r.balancesAfter.map((b) => [b.accountNumber, b.balance]) : Object.entries(r.balancesAfter)).map(([n, b]) => [`New balance ${formatAccountNumber(n)}`, money(b)]),
   ];
@@ -320,7 +320,7 @@ export function historyView() {
 
   async function load() {
     try {
-      const res = await api.history({ accountId: accountSel.value, type: typeSel.value, from: fromDate.value, to: toDate.value, page, size: 10 });
+      const res = await api.history({ accountId: accountSel.value, type: typeSel.value, from: dayStart(fromDate.value), to: dayEnd(toDate.value), page, size: 10 });
       results.replaceChildren(
         h('p', { class: 'muted small' }, `${res.total} transaction${res.total === 1 ? '' : 's'} found`),
         transactionTable(res.items, { caption: 'Transaction history', showId: true }));
