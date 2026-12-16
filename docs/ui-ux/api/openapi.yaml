@@ -277,10 +277,10 @@ paths:
   /transactions/history:
     get:
       tags: [Transactions]
-      summary: Transaction history of an own account, with filters
+      summary: Transaction history of the caller's own accounts, with filters
       operationId: getHistory
       parameters:
-        - { name: accountId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: accountId, in: query, required: false, description: 'One of the caller''s accounts. Left out: all of them', schema: { type: string, format: uuid } }
         - { name: type, in: query, schema: { $ref: '#/components/schemas/TxType' } }
         - { name: from, in: query, schema: { type: string, format: date-time } }
         - { name: to, in: query, schema: { type: string, format: date-time } }
@@ -668,7 +668,7 @@ components:
         occurredAt: { type: string, format: date-time }
         loggedAt: { type: string, format: date-time }
         actorUserId: { type: string, format: uuid, nullable: true }
-        eventType: { type: string, example: TRANSFER }
+        eventType: { type: string, example: TRANSFER_INTERNAL }
         accountId: { type: string, format: uuid, nullable: true }
         transactionId: { type: string, format: uuid, nullable: true }
         amount: { allOf: [ { $ref: '#/components/schemas/Money' } ], nullable: true }
