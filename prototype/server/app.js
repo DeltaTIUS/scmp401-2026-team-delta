@@ -208,8 +208,13 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
     ctx.src = src;
     ctx.dst = dst;
 
-    if (user.status === 'FROZEN' || (src && src.status === 'FROZEN') || (dst && dst.status === 'FROZEN')) {
+    if (user.status === 'FROZEN' || (src && src.status === 'FROZEN')) {
       throw new ApiError(403, 'ERR_ACCOUNT_FROZEN', 'This account is frozen. Please contact the bank.');
+    }
+    // Freezing sets the status of the customer, not of their accounts, so check the recipient's owner too.
+    const dstOwner = dst && db.prepare('SELECT status FROM users WHERE user_id = ?').get(dst.user_id);
+    if (dst && (dst.status === 'FROZEN' || dstOwner.status === 'FROZEN')) {
+      throw new ApiError(403, 'ERR_ACCOUNT_FROZEN', 'The recipient account cannot receive money right now.');
     }
     if (src) {
       const err = rules.checkDebit(src, p.amount, savingsMinCents());
