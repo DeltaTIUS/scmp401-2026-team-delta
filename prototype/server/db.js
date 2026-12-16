@@ -120,7 +120,7 @@ const PARAMETERS = [
   ['SESSION_IDLE_MINUTES', '15', 'Session idle timeout'],
 ];
 
-// Fake demo data (TEAM_CONTEXT 5.6). Passwords are stored as BCrypt hashes.
+// Fake demo data. Passwords are stored as BCrypt hashes.
 const DEMO_USERS = [
   {
     fullName: 'Sara Ahmed', email: 'sara@demo.bank', phone: '+9647500000001',
@@ -130,7 +130,7 @@ const DEMO_USERS = [
   {
     fullName: 'Omar Karim', email: 'omar@demo.bank', phone: '+9647500000002',
     password: 'Demo@1234', role: 'CUSTOMER',
-    accounts: [['1000000003', 'CURRENT', 50000, 50000], ['1000000004', 'SAVINGS', 150000, 0]],
+    accounts: [['1000000003', 'CURRENT', 25000, 50000], ['1000000004', 'SAVINGS', 80000, 0]],
   },
   {
     fullName: 'Admin User', email: 'admin@demo.bank', phone: '+9647500000099',
