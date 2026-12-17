@@ -37,7 +37,7 @@ This section is the contract between the web front end and the back end. Both si
 | GET | `/admin/parameters` | ADMIN | List system parameters | 200 | 401, 403 |
 | GET / PUT | `/admin/parameters/{key}` | ADMIN | Read or change one parameter | 200 | 400, 401, 403, 404 |
 
-**The audit log is read-only through the API.** `/admin/audit-logs` has only `GET`; there is no `POST`, `PUT`, `PATCH` or `DELETE` for audit rows. Every admin action is itself written to the audit log: admin login, `USER_FROZEN`, `USER_UNFROZEN`, `PARAMETER_CHANGED` (Product Owner condition D1a). The database enforces the same rule with the append-only trigger, so it holds even if the code were wrong.
+**The audit log is read-only through the API.** `/admin/audit-logs` has only `GET`; there is no `POST`, `PUT`, `PATCH` or `DELETE` for audit rows. The `transactionId` filter takes the full ID or its first characters. Every admin action is itself written to the audit log: admin login, `USER_FROZEN`, `USER_UNFROZEN`, `PARAMETER_CHANGED` (Product Owner condition D1a). The database enforces the same rule with the append-only trigger, so it holds even if the code were wrong.
 
 ## 5.3 The four endpoints from the brief, in full
 
@@ -133,6 +133,7 @@ Response `201 Created` (TxReceipt):
   "from": "1000000001",
   "to": "1000000002",
   "amount": 250.00,
+  "description": "Monthly saving",
   "status": "COMPLETED",
   "createdAt": "2026-12-13T20:15:04Z",
   "balancesAfter": [
@@ -142,7 +143,7 @@ Response `201 Created` (TxReceipt):
 }
 ```
 
-`balancesAfter` lists only the caller's own accounts. For an external transfer `type` is `TRANSFER_EXTERNAL` and only the source account is listed: a customer never sees another customer's balance.
+`balancesAfter` lists only the caller's own accounts. For an external transfer `type` is `TRANSFER_EXTERNAL` and only the source account is listed: a customer never sees another customer's balance. `description` is the optional text from the request (at most 140 characters). It is only on this receipt; the ledger does not store it.
 
 What the server does (M3 database section 4, the atomic transfer):
 
