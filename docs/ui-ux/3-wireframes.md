@@ -100,7 +100,7 @@ The login form is the only entry point for every role. A wrong email and a wrong
 
 ![W02 Two-factor prompt with ERR_INVALID_MFA](wireframes/w02-mfa.png)
 
-The pre-MFA state holds only a short-lived `mfaToken` that can call nothing but the verification endpoint. After three wrong codes the pending login is cancelled. On success the access token is kept in memory only, never in browser storage (TEAM_CONTEXT 5.9), and the router opens the home screen of the user's role.
+The pre-MFA state holds only a short-lived `mfaToken` that can call nothing but the verification endpoint. After three wrong codes the pending login is cancelled. On success the access token is kept in memory only, never in browser storage, and the router opens the home screen of the user's role.
 
 ### W03 Registration, validation errors
 
@@ -176,7 +176,7 @@ Freezing is a destructive action, so it needs a confirmation modal and a reason.
 
 ![W14 Audit log](wireframes/w14-admin-audit.png)
 
-The audit log is read-only for administrators and auditors: it can be filtered by time range, transaction ID and event type, but never edited or deleted. Every admin action appears in it as well (TEAM_CONTEXT 5.9).
+The audit log is read-only for administrators and auditors: it can be filtered by time range, transaction ID and event type, but never edited or deleted. Every admin action appears in it as well.
 
 ### W15 Admin: system parameter change
 

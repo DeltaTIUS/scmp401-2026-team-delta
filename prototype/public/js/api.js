@@ -2,7 +2,7 @@
 // The token is kept in memory only (a module variable), never in localStorage or
 // sessionStorage, so a script injected into the page cannot read it from storage.
 // Reloading the page ends the session. The server sends a fresh token in
-// X-Refreshed-Token on every authenticated response, and it replaces this one.
+// X-Access-Token on every authenticated response, and it replaces this one.
 
 export class ApiError extends Error {
   constructor(status, code, message, requestId) {
@@ -52,8 +52,10 @@ async function request(method, path, { body, token, headers = {} } = {}) {
     throw new ApiError(0, 'ERR_NETWORK', 'Cannot reach the bank server. Check your connection and try again.');
   }
 
-  const refreshed = res.headers.get('X-Refreshed-Token');
-  if (refreshed && !token && session.token) memory.token = refreshed;
+  // Only when the session is still the one that sent this request, so a late
+  // response cannot bring back a session that has ended.
+  const refreshed = res.headers.get('X-Access-Token');
+  if (refreshed && !token && session.token && session.token === bearer) memory.token = refreshed;
 
   if (res.status === 204) return null;
   const data = await res.json().catch(() => null);
