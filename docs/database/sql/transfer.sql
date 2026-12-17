@@ -167,6 +167,12 @@ BEGIN
         IF v_src.status <> 'ACTIVE' OR v_dst.status <> 'ACTIVE' THEN
             RAISE EXCEPTION 'ERR_ACCOUNT_FROZEN';
         END IF;
+        -- Freezing sets the status of the customer, not of their accounts, so a
+        -- frozen recipient is refused here.
+        SELECT u.status INTO v_user_status FROM auth.users u WHERE u.user_id = v_dst.user_id;
+        IF v_user_status = 'FROZEN' THEN
+            RAISE EXCEPTION 'ERR_ACCOUNT_FROZEN';
+        END IF;
 
         -- Business rule of the source account type (SR-2.1, SR-2.3).
         IF v_src.account_type = 'CURRENT'

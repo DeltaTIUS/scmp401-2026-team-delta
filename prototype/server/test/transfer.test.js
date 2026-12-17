@@ -157,6 +157,30 @@ test('frozen customer gets 403 and the admin actions are audited', async () => {
   assert.ok(logins.body.total >= 1);
 });
 
+test('nobody can send money to a frozen customer until they are unfrozen', async () => {
+  const admin = await login('admin@demo.bank', 'Admin@1234');
+  const users = await call('GET', '/admin/users?query=omar', { token: admin });
+  const setStatus = (status) => call('PATCH', `/admin/users/${users.body.items[0].userId}/status`, {
+    token: admin, body: { status, reason: 'test' },
+  });
+  if (users.body.items[0].status !== 'FROZEN') assert.equal((await setStatus('FROZEN')).status, 200);
+
+  const sara = await login('sara@demo.bank', 'Demo@1234');
+  const before = (await accountsOf(sara)).CURRENT;
+  const send = () => call('POST', '/transfers', {
+    token: sara, key: crypto.randomUUID(),
+    body: { fromAccountId: before.accountId, toAccountNumber: '1000000003', amount: 10 },
+  });
+
+  const refused = await send();
+  assert.equal(refused.status, 403);
+  assert.equal(refused.body.error.code, 'ERR_ACCOUNT_FROZEN');
+  assert.equal((await accountsOf(sara)).CURRENT.balance, before.balance);
+
+  assert.equal((await setStatus('ACTIVE')).status, 200);
+  assert.equal((await send()).status, 201);
+});
+
 test('customers cannot use admin endpoints', async () => {
   const token = await login('sara@demo.bank', 'Demo@1234');
   const res = await call('GET', '/admin/audit-logs', { token });
