@@ -37,7 +37,7 @@ This section is the contract between the web front end and the back end. Both si
 | GET | `/admin/parameters` | ADMIN | List system parameters | 200 | 401, 403 |
 | GET / PUT | `/admin/parameters/{key}` | ADMIN | Read or change one parameter | 200 | 400, 401, 403, 404 |
 
-**The audit log is read-only through the API.** `/admin/audit-logs` has only `GET`; there is no `POST`, `PUT`, `PATCH` or `DELETE` for audit rows. Every admin action is itself written to the audit log: admin login, `USER_FROZEN`, `USER_UNFROZEN`, `PARAMETER_CHANGED` (Product Owner condition D1a). The database enforces the same rule with the append-only trigger, so it holds even if the code were wrong.
+**The audit log is read-only through the API.** `/admin/audit-logs` has only `GET`; there is no `POST`, `PUT`, `PATCH` or `DELETE` for audit rows. The `transactionId` filter takes the full ID or its first characters. Every admin action is itself written to the audit log: admin login, `USER_FROZEN`, `USER_UNFROZEN`, `PARAMETER_CHANGED` (Product Owner condition D1a). The database enforces the same rule with the append-only trigger, so it holds even if the code were wrong.
 
 ## 5.3 The four endpoints from the brief, in full
 
@@ -133,6 +133,7 @@ Response `201 Created` (TxReceipt):
   "from": "1000000001",
   "to": "1000000002",
   "amount": 250.00,
+  "description": "Monthly saving",
   "status": "COMPLETED",
   "createdAt": "2026-12-13T20:15:04Z",
   "balancesAfter": [
@@ -142,7 +143,7 @@ Response `201 Created` (TxReceipt):
 }
 ```
 
-`balancesAfter` lists only the caller's own accounts. For an external transfer `type` is `TRANSFER_EXTERNAL` and only the source account is listed: a customer never sees another customer's balance.
+`balancesAfter` lists only the caller's own accounts. For an external transfer `type` is `TRANSFER_EXTERNAL` and only the source account is listed: a customer never sees another customer's balance. `description` is the optional text from the request (at most 140 characters). It is only on this receipt; the ledger does not store it.
 
 What the server does (M3 database section 4, the atomic transfer):
 
@@ -172,11 +173,11 @@ What the server does (M3 database section 4, the atomic transfer):
 
 ### GET /api/v1/transactions/history
 
-Returns one page of the caller's transactions for one of their accounts, newest first.
+Returns one page of the caller's transactions, newest first, for one of their accounts or for all of them.
 
 Headers: `Authorization: Bearer <accessToken>`
 
-Query: `accountId` (required), `type` (`DEPOSIT`, `WITHDRAWAL`, `TRANSFER_INTERNAL`, `TRANSFER_EXTERNAL`, `INTEREST`), `from`, `to` (ISO 8601), `page` (from 0, default 0), `size` (1 to 100, default 20).
+Query (all optional): `accountId` (one of the caller's accounts; without it, all of them), `type` (`DEPOSIT`, `WITHDRAWAL`, `TRANSFER_INTERNAL`, `TRANSFER_EXTERNAL`, `INTEREST`), `from`, `to` (ISO 8601), `page` (from 0, default 0), `size` (1 to 100, default 20).
 
 Example: `GET /api/v1/transactions/history?accountId=1f0e4b2a-...&type=TRANSFER_INTERNAL&page=0&size=20`
 
@@ -264,7 +265,7 @@ The API is the driving adapter (REST controller) of the Milestone 2 hexagonal de
 |---|---|---|---|
 | `/auth/register`, `/auth/mfa/enroll/verify`, `/auth/login`, `/auth/mfa/verify`, `/auth/logout` | **Auth Module** | `RegisterUseCase`, `LoginUseCase`, `VerifyMfaUseCase`, `SessionStore`, `OtpSender` | `LOGIN_SUCCESS`, `LOGIN_FAILED`, `ACCOUNT_LOCKED`, `MFA_FAILED`, `LOGOUT` |
 | `/accounts/me` | **Account Engine** | `GetBalanceUseCase`, `AccountRepository` | `BALANCE_INQUIRY` |
-| `/transfers`, `/transactions/deposit`, `/transactions/withdraw`, `/transactions/history` | **Transaction Processor** (with the Account Engine's `AccountLockPort` for row locks) | `TransferUseCase`, `DepositUseCase`, `WithdrawUseCase`, `LedgerRepository` | `TRANSFER`, `DEPOSIT`, `WITHDRAWAL` (success and failure) |
+| `/transfers`, `/transactions/deposit`, `/transactions/withdraw`, `/transactions/history` | **Transaction Processor** (with the Account Engine's `AccountLockPort` for row locks) | `TransferUseCase`, `DepositUseCase`, `WithdrawUseCase`, `LedgerRepository` | `TRANSFER_INTERNAL`, `TRANSFER_EXTERNAL`, `DEPOSIT`, `WITHDRAWAL`; on failure `TRANSFER_FAILED`, `DEPOSIT_FAILED`, `WITHDRAWAL_FAILED` |
 | `/admin/users`, `/admin/users/{userId}/status`, `/admin/parameters` | Auth Module (users, status) and configuration | `FreezeUserUseCase`, `ParameterRepository` | `USER_FROZEN`, `USER_UNFROZEN`, `PARAMETER_CHANGED`, `ADMIN_LOGIN` |
 | `/admin/audit-logs` | **Audit Logger** (read side) | `AuditQueryUseCase` (read-only) | none (reading changes nothing) |
 

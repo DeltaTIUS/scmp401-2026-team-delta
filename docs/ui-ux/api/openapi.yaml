@@ -207,6 +207,7 @@ paths:
                 from: '1000000001'
                 to: '1000000002'
                 amount: 250.00
+                description: Monthly saving
                 status: COMPLETED
                 createdAt: '2026-12-13T20:15:04Z'
                 balancesAfter:
@@ -277,10 +278,10 @@ paths:
   /transactions/history:
     get:
       tags: [Transactions]
-      summary: Transaction history of an own account, with filters
+      summary: Transaction history of the caller's own accounts, with filters
       operationId: getHistory
       parameters:
-        - { name: accountId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: accountId, in: query, required: false, description: 'One of the caller''s accounts. Left out: all of them', schema: { type: string, format: uuid } }
         - { name: type, in: query, schema: { $ref: '#/components/schemas/TxType' } }
         - { name: from, in: query, schema: { type: string, format: date-time } }
         - { name: to, in: query, schema: { type: string, format: date-time } }
@@ -352,7 +353,7 @@ paths:
       parameters:
         - { name: from, in: query, schema: { type: string, format: date-time } }
         - { name: to, in: query, schema: { type: string, format: date-time } }
-        - { name: transactionId, in: query, schema: { type: string, format: uuid } }
+        - { name: transactionId, in: query, description: The full transaction ID or its first characters, schema: { type: string, example: 9c3e6a1b } }
         - { name: eventType, in: query, schema: { type: string, example: USER_FROZEN } }
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/Size'
@@ -640,6 +641,7 @@ components:
         from: { type: string, nullable: true, description: Source account number (null for deposits) }
         to: { type: string, nullable: true, description: Target account number (null for withdrawals) }
         amount: { $ref: '#/components/schemas/Money' }
+        description: { type: string, maxLength: 140, description: The text sent with the transfer. Only on the transfer receipt; it is not stored }
         status: { type: string, enum: [PENDING, COMPLETED, FAILED] }
         createdAt: { type: string, format: date-time }
         balancesAfter:
@@ -668,7 +670,7 @@ components:
         occurredAt: { type: string, format: date-time }
         loggedAt: { type: string, format: date-time }
         actorUserId: { type: string, format: uuid, nullable: true }
-        eventType: { type: string, example: TRANSFER }
+        eventType: { type: string, example: TRANSFER_INTERNAL }
         accountId: { type: string, format: uuid, nullable: true }
         transactionId: { type: string, format: uuid, nullable: true }
         amount: { allOf: [ { $ref: '#/components/schemas/Money' } ], nullable: true }

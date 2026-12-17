@@ -22,6 +22,10 @@ export function h(tag, attrs = {}, ...children) {
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 export const money = (n) => usd.format(n);
 export const dateTime = (iso) => new Date(iso).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
+// A date field gives a local day without a time. The API filters on exact times,
+// so send the first and the last moment of that day.
+export const dayStart = (day) => (day ? new Date(`${day}T00:00:00`).toISOString() : '');
+export const dayEnd = (day) => (day ? new Date(`${day}T23:59:59.999`).toISOString() : '');
 export const formatAccountNumber = (n) => `${n.slice(0, 4)} ${n.slice(4, 8)} ${n.slice(8)}`;
 export const shortId = (id) => (id ? `${id.slice(0, 8)}…` : '');
 

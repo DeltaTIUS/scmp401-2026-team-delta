@@ -1,9 +1,9 @@
 // Admin screens: Users (freeze / unfreeze), Audit log, System parameters (CR-3).
 
 import { api } from './api.js';
-import { h, field, money, dateTime, shortId, showBanner, showError, clearBanners, openModal, statusBadge } from './ui.js';
+import { h, field, money, dateTime, dayStart, dayEnd, shortId, showBanner, showError, clearBanners, openModal, statusBadge } from './ui.js';
 
-const EVENT_TYPES = ['LOGIN_SUCCESS', 'LOGIN_FAILED', 'LOGIN_BLOCKED', 'ACCOUNT_LOCKED', 'MFA_FAILED', 'MFA_ENROLLED', 'USER_REGISTERED', 'LOGOUT', 'BALANCE_INQUIRY', 'TRANSFER_INTERNAL', 'TRANSFER_EXTERNAL', 'ADMIN_LOGIN', 'USER_FROZEN', 'USER_UNFROZEN', 'PARAMETER_CHANGED'];
+const EVENT_TYPES = ['LOGIN_SUCCESS', 'LOGIN_FAILED', 'LOGIN_BLOCKED', 'ACCOUNT_LOCKED', 'MFA_FAILED', 'MFA_ENROLLED', 'USER_REGISTERED', 'LOGOUT', 'BALANCE_INQUIRY', 'TRANSFER_INTERNAL', 'TRANSFER_EXTERNAL', 'TRANSFER_FAILED', 'DEPOSIT', 'DEPOSIT_FAILED', 'WITHDRAWAL', 'WITHDRAWAL_FAILED', 'ADMIN_LOGIN', 'USER_FROZEN', 'USER_UNFROZEN', 'PARAMETER_CHANGED'];
 
 function pageHeader(title, subtitle) {
   return h('header', { class: 'page-header' },
@@ -97,7 +97,7 @@ export function adminAuditView() {
 
   async function load() {
     try {
-      const res = await api.auditLogs({ from: fromDate.value, to: toDate.value, transactionId: txId.value.trim(), eventType: eventSel.value, page, size: 15 });
+      const res = await api.auditLogs({ from: dayStart(fromDate.value), to: dayEnd(toDate.value), transactionId: txId.value.trim(), eventType: eventSel.value, page, size: 15 });
       if (!typesLoaded) {
         eventSel.append(...(res.eventTypes ?? EVENT_TYPES).map((t) => h('option', { value: t }, t)));
         typesLoaded = true;
