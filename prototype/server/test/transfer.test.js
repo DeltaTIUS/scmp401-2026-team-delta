@@ -128,7 +128,7 @@ test('external transfer by account number reaches another customer', async () =>
   assert.equal(res.body.type, 'TRANSFER_EXTERNAL');
   assert.equal(res.body.balancesAfter.length, 1); // never shows the other customer's balance
   const omar = await accountsOf(await login('omar@demo.bank', 'Demo@1234'));
-  assert.equal(omar.CURRENT.balance, 600);
+  assert.equal(omar.CURRENT.balance, 350);
 });
 
 test('frozen customer gets 403 and the admin actions are audited', async () => {

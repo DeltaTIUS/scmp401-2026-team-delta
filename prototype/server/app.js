@@ -15,6 +15,7 @@ const rules = require('./rules');
 const MFA_TEST_CODE = '123456'; // mock second factor for the prototype
 const ACCESS_TTL_SECONDS = 15 * 60;
 const MFA_TTL_SECONDS = 5 * 60;
+const MFA_MAX_ATTEMPTS = 3; // wrong codes before the mfaToken is cancelled
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_RE = /^\+?[0-9]{7,15}$/;
@@ -79,6 +80,7 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
   // No secret in the repo: without JWT_SECRET a random one is made at start.
   const secret = jwtSecret || crypto.randomBytes(32).toString('hex');
   const revokedTokenIds = new Set(); // logged-out tokens
+  const wrongMfaCodes = new Map(); // mfaToken id -> wrong codes so far
   const dummyHash = bcrypt.hashSync('not-a-real-password', BCRYPT_COST);
 
   const param = (key) => db.prepare('SELECT param_value FROM system_parameters WHERE param_key = ?')
@@ -399,8 +401,16 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
     if (!user) throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
     if (String(code) !== MFA_TEST_CODE) {
       audit({ req, actor: user.user_id, type: 'MFA_FAILED', result: 'FAILURE' });
+      const wrong = (wrongMfaCodes.get(claims.jti) ?? 0) + 1;
+      wrongMfaCodes.set(claims.jti, wrong);
+      if (wrong >= MFA_MAX_ATTEMPTS) {
+        wrongMfaCodes.delete(claims.jti);
+        revokedTokenIds.add(claims.jti); // contract 5.5: start again from the login
+        throw new ApiError(401, 'ERR_INVALID_MFA', 'Too many wrong codes. Please log in again.');
+      }
       throw new ApiError(401, 'ERR_INVALID_MFA', 'The verification code is not correct.');
     }
+    wrongMfaCodes.delete(claims.jti);
     revokedTokenIds.add(claims.jti); // the MFA token works once
     audit({ req, actor: user.user_id, type: user.role === 'ADMIN' ? 'ADMIN_LOGIN' : 'LOGIN_SUCCESS' });
     res.json(sessionResponse(user));
@@ -421,18 +431,22 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
     res.json(accounts.map((a) => accountView(a, minCents)));
   });
 
-  // Body: { fromAccountId, toAccountId | toAccountNumber, amount }
+  // Body: { fromAccountId, toAccountId | toAccountNumber, amount, description? }
   // toAccountId = internal (own accounts), toAccountNumber = external (CR-1).
   api.post('/transfers', auth, requireRole('CUSTOMER'), (req, res) => {
-    const { fromAccountId, toAccountId, toAccountNumber } = req.body ?? {};
+    const { fromAccountId, toAccountId, toAccountNumber, description } = req.body ?? {};
     if (typeof fromAccountId !== 'string' || (toAccountId === undefined && toAccountNumber === undefined)) {
       throw new ApiError(400, 'ERR_VALIDATION', 'fromAccountId and toAccountId or toAccountNumber are required.');
+    }
+    if (description !== undefined && (typeof description !== 'string' || description.length > 140)) {
+      throw new ApiError(400, 'ERR_VALIDATION', 'description must be text of at most 140 characters.');
     }
     const receipt = moveMoney(req, {
       kind: 'TRANSFER', sourceId: fromAccountId,
       targetId: toAccountId, targetNumber: toAccountId === undefined ? toAccountNumber : undefined,
     });
-    res.status(201).json(receipt);
+    // Shown on the receipt only; the ledger table has no description column.
+    res.status(201).json(description ? { ...receipt, description } : receipt);
   });
 
   // M2 endpoints kept: { accountId, amount }
@@ -538,8 +552,12 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
     const args = [];
     if (from) { where.push('occurred_at >= ?'); args.push(from); }
     if (to) { where.push('occurred_at <= ?'); args.push(to); }
-    for (const [key, column] of [['transactionId', 'transaction_id'], ['eventType', 'event_type'],
-      ['accountId', 'account_id']]) {
+    if (req.query.transactionId) { // the full ID or its first characters (wireframe W14)
+      const prefix = String(req.query.transactionId).toLowerCase();
+      where.push('substr(transaction_id, 1, ?) = ?');
+      args.push(prefix.length, prefix);
+    }
+    for (const [key, column] of [['eventType', 'event_type'], ['accountId', 'account_id']]) {
       if (req.query[key]) { where.push(`${column} = ?`); args.push(String(req.query[key])); }
     }
     const sqlWhere = where.join(' AND ');
