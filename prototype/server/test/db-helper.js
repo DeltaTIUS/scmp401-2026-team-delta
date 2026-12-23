@@ -31,7 +31,18 @@ async function freshDatabase() {
     links,
     async drop() {
       await pool.end();
-      await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+      // The closed connections may still be shutting down on the server for a few
+      // milliseconds. Wait for them instead of cutting them off (WITH FORCE), which
+      // would raise an error on a connection the test no longer listens to.
+      for (let i = 0; ; i += 1) {
+        try {
+          await admin.query(`DROP DATABASE ${name}`);
+          break;
+        } catch (err) {
+          if (err.code !== '55006' || i >= 50) throw err; // 55006: database still in use
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
       await admin.end();
     },
   };

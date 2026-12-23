@@ -64,6 +64,8 @@ prototype/
 │   ├── index.js         local start on port 3000
 │   ├── app.js           Express app: API under /api/v1 (see docs/ui-ux/5-api-contract.md), JWT sessions, TOTP, audit rows
 │   ├── pg.js            PostgreSQL pool and one-transaction helper (BEGIN ... COMMIT on one connection)
+│   ├── money.js         transfers, deposit, withdraw and open Savings (registerMoneyRoutes)
+│   ├── demo-data.js     about 30 days of demo history that adds up to the balances
 │   ├── db.js            runs docs/database/sql/schema.sql (without its roles part) plus 3 small tables, and the demo data
 │   ├── setup-db.js      npm run db:setup
 │   ├── totp.js          6-digit codes (RFC 6238), secret stored with AES-256-GCM

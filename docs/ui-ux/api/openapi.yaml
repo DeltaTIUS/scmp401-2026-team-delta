@@ -175,13 +175,14 @@ paths:
   /accounts:
     post:
       tags: [Accounts]
-      summary: Open a second account; audited as ACCOUNT_OPENED (and DEPOSIT for the opening deposit)
+      summary: Open a Savings account, funded from the caller's Current account; audited as ACCOUNT_OPENED
       description: |
-        A customer has at most one ACTIVE or FROZEN account of each type; registration opens the
-        Current account. Savings needs an opening deposit of at least SAVINGS_MIN_BALANCE (100.00),
-        recorded as a DEPOSIT in the ledger with the Idempotency-Key as its request_id. A Current
-        account gets the default overdraft limit (OVERDRAFT_LIMIT_DEFAULT) and may open with 0.
-        A frozen customer cannot open accounts.
+        Registration opens the Current account; this opens the one Savings account a customer may have.
+        The amount (at least SAVINGS_MIN_BALANCE, 100.00) moves from the caller's own Current account
+        in one transaction: new account, both balances, a TRANSFER_INTERNAL ledger row (request_id =
+        Idempotency-Key) and the audit row, or nothing. The Current account is locked with
+        SELECT ... FOR UPDATE. Savings start with the customer's own money: the amount may not use the
+        overdraft (amount <= Current balance). A frozen customer cannot open an account.
       operationId: openAccount
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -190,7 +191,7 @@ paths:
         content:
           application/json:
             schema: { $ref: '#/components/schemas/OpenAccountRequest' }
-            example: { type: SAVINGS, openingDeposit: 150.00 }
+            example: { type: SAVINGS, fromAccountId: 1f0e4b2a-6c3d-4e5f-9a8b-7c6d5e4f3a21, amount: 150.00 }
       responses:
         '201':
           description: Account opened
@@ -201,6 +202,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -516,7 +518,7 @@ components:
           example:
             error: { code: ERR_ACCOUNT_NOT_FOUND, message: No account with that number., requestId: 7a3b... }
     Conflict:
-      description: ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_PHONE_TAKEN, ERR_ALREADY_IN_STATE, ERR_ACCOUNT_EXISTS
+      description: ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_PHONE_TAKEN, ERR_ALREADY_IN_STATE, ERR_SAVINGS_EXISTS
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -555,7 +557,7 @@ components:
                      ERR_INVALID_CREDENTIALS, ERR_INVALID_MFA, ERR_SESSION_EXPIRED, ERR_UNAUTHORIZED,
                      ERR_ACCOUNT_LOCKED, ERR_ACCOUNT_FROZEN, ERR_FORBIDDEN,
                      ERR_ACCOUNT_NOT_FOUND, ERR_USER_NOT_FOUND, ERR_PARAMETER_NOT_FOUND, ERR_NOT_FOUND,
-                     ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_PHONE_TAKEN, ERR_ALREADY_IN_STATE, ERR_ACCOUNT_EXISTS,
+                     ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_PHONE_TAKEN, ERR_ALREADY_IN_STATE, ERR_SAVINGS_EXISTS,
                      ERR_RATE_LIMITED, ERR_INTERNAL, ERR_SERVICE_UNAVAILABLE]
             message: { type: string, description: Safe text for the user; never a stack trace }
             requestId: { type: string, description: Correlates with the server log and audit trail }
@@ -651,10 +653,11 @@ components:
         status: { type: string, enum: [ACTIVE, FROZEN, CLOSED] }
     OpenAccountRequest:
       type: object
-      required: [type]
+      required: [type, fromAccountId, amount]
       properties:
-        type: { type: string, enum: [SAVINGS, CURRENT] }
-        openingDeposit: { allOf: [ { $ref: '#/components/schemas/Money' } ], description: 'Savings: required, at least 100.00. Current: optional, default 0.' }
+        type: { type: string, enum: [SAVINGS] }
+        fromAccountId: { type: string, format: uuid, description: The caller's own Current account }
+        amount: { allOf: [ { $ref: '#/components/schemas/Money' } ], description: 'At least 100.00 and at most the Current balance (no overdraft)' }
     TransferRequest:
       type: object
       description: Give toAccountId (own account, internal) or toAccountNumber (another customer in our bank, external), not both.
