@@ -127,9 +127,21 @@ function createApp({
       ON CONFLICT (token_id) DO NOTHING`, [jti, exp]);
   }
 
-  function signAccess(user) {
-    return jwt.sign({ sub: user.user_id, role: user.role, stage: 'access' }, secret,
+  // sid is the same in every token of one login, so a logout ends all of them at once.
+  function signAccess(user, sid) {
+    return jwt.sign({ sub: user.user_id, role: user.role, stage: 'access', sid }, secret,
       { algorithm: 'HS256', expiresIn: ACCESS_TTL_SECONDS, jwtid: crypto.randomUUID() });
+  }
+
+  // Keeps the login after a page reload. The page's own code cannot read this cookie
+  // (HttpOnly), other sites cannot send it (SameSite=Strict), and it only goes to
+  // /auth/session. One cookie per login, so two tabs can hold two different users.
+  const cookieName = (sid) => `delta_session_${sid}`;
+  const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: Boolean(process.env.VERCEL), path: '/api/v1/auth/session' };
+  function setSessionCookie(res, user, sid) {
+    const token = jwt.sign({ sub: user.user_id, stage: 'reload', sid }, secret,
+      { algorithm: 'HS256', expiresIn: ACCESS_TTL_SECONDS, jwtid: crypto.randomUUID() });
+    res.cookie(cookieName(sid), token, { ...cookieOptions, maxAge: ACCESS_TTL_SECONDS * 1000 });
   }
 
   function signStage(user, stage) {
@@ -162,8 +174,9 @@ function createApp({
 
   const publicUser = (u) => ({ userId: u.user_id, fullName: u.full_name, role: u.role, status: u.status });
 
-  function sessionResponse(user) {
-    return { accessToken: signAccess(user), expiresIn: ACCESS_TTL_SECONDS, user: publicUser(user) };
+  function sessionResponse(res, user, sid = crypto.randomUUID()) {
+    setSessionCookie(res, user, sid);
+    return { accessToken: signAccess(user, sid), expiresIn: ACCESS_TTL_SECONDS, sessionId: sid, user: publicUser(user) };
   }
 
   // Authorization: Bearer <JWT>. While the session is used, a fresh token is
@@ -180,14 +193,15 @@ function createApp({
       }
       throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Invalid token.');
     }
-    if (claims.stage !== 'access' || await isRevoked(claims.jti)) {
+    if (claims.stage !== 'access' || !isUuid(claims.sid) || await isRevoked(claims.sid)) {
       throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Invalid token.');
     }
     const user = await getUser(claims.sub);
     if (!user) throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Invalid token.');
     req.user = user;
     req.claims = claims;
-    res.set('X-Access-Token', signAccess(user));
+    res.set('X-Access-Token', signAccess(user, claims.sid));
+    setSessionCookie(res, user, claims.sid);
     next();
   }
 
@@ -295,7 +309,7 @@ function createApp({
       await revoke(claims.jti, claims.exp, c);
       await audit(c, { req, actor: user.user_id, type: 'MFA_ENROLLED' });
     });
-    res.json(sessionResponse(user));
+    res.json(sessionResponse(res, user));
   });
 
   api.post('/auth/login', async (req, res) => {
@@ -356,11 +370,30 @@ function createApp({
       VALUES ($1, to_timestamp($2)) ON CONFLICT (token_id) DO NOTHING`, [claims.jti, claims.exp]);
     if (rowCount === 0) throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
     await audit(pool, { req, actor: user.user_id, type: user.role === 'ADMIN' ? 'ADMIN_LOGIN' : 'LOGIN_SUCCESS' });
-    res.json(sessionResponse(user));
+    res.json(sessionResponse(res, user));
+  });
+
+  // After a page reload: the cookie of this login gives the page a new access token.
+  api.post('/auth/session', async (req, res) => {
+    const ended = () => new ApiError(401, 'ERR_SESSION_EXPIRED', 'Your session expired. Please log in again.');
+    const { sessionId } = req.body ?? {};
+    if (!isUuid(sessionId)) throw ended();
+    const prefix = `${cookieName(sessionId)}=`;
+    const cookie = (req.get('Cookie') || '').split('; ').find((c) => c.startsWith(prefix));
+    let claims;
+    try {
+      claims = jwt.verify(cookie ? cookie.slice(prefix.length) : '', secret, { algorithms: ['HS256'] });
+    } catch { throw ended(); }
+    if (claims.stage !== 'reload' || claims.sid !== sessionId || await isRevoked(sessionId)) throw ended();
+    const user = await getUser(claims.sub);
+    if (!user) throw ended();
+    res.json(sessionResponse(res, user, sessionId));
   });
 
   api.post('/auth/logout', auth, async (req, res) => {
-    await revoke(req.claims.jti, req.claims.exp);
+    // Tokens made by other requests of this login can be a little newer: block them for a full lifetime.
+    await revoke(req.claims.sid, Math.floor(Date.now() / 1000) + ACCESS_TTL_SECONDS + 60);
+    res.clearCookie(cookieName(req.claims.sid), cookieOptions);
     // Keep the two session tables small: expired rows are no longer needed.
     await pool.query('DELETE FROM auth.revoked_tokens WHERE expires_at < now()');
     await pool.query('DELETE FROM auth.mfa_attempts WHERE expires_at < now()');

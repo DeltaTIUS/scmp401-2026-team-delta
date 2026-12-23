@@ -144,6 +144,25 @@ paths:
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/InternalError' }
 
+  /auth/session:
+    post:
+      tags: [Auth]
+      summary: Continue the login after a page reload (needs the HttpOnly session cookie)
+      operationId: continueSession
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId]
+              properties:
+                sessionId: { type: string, format: uuid }
+      responses:
+        '200': { description: 'A new access token, same body as /auth/mfa/verify' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
   /auth/logout:
     post:
       tags: [Auth]
