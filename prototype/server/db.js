@@ -13,6 +13,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const bcrypt = require('bcryptjs');
 const totp = require('./totp');
+const { seedDemoHistory } = require('./demo-data');
 
 const BCRYPT_COST = 12;
 const SCHEMA_FILE = path.join(__dirname, '..', '..', 'docs', 'database', 'sql', 'schema.sql');
@@ -73,11 +74,13 @@ async function createSchema(pool) {
   await pool.query(EXTRA_SQL);
 }
 
-// Returns the otpauth:// links of the demo users, so their codes can be added to
-// an authenticator app. Print them once in a terminal; never save them in the repo.
+// Returns { links, history }: the otpauth:// links of newly added demo users (for an
+// authenticator app; never save them in the repo) and how many demo history rows
+// were added. Safe to run again: existing users and history rows are skipped.
 async function seed(pool, { demoPassword, adminPassword, key } = {}) {
   if (!demoPassword || !adminPassword) throw new Error('DEMO_PASSWORD and ADMIN_PASSWORD are required.');
   const links = [];
+  let history = 0;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -102,6 +105,8 @@ async function seed(pool, { demoPassword, adminPassword, key } = {}) {
         [number, userId, type, balance, overdraft]);
       }
     }
+    // About 30 days of history for Sara and Omar (server/demo-data.js), so the chart has data.
+    history = await seedDemoHistory(client);
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -109,7 +114,7 @@ async function seed(pool, { demoPassword, adminPassword, key } = {}) {
   } finally {
     client.release();
   }
-  return links;
+  return { links, history };
 }
 
 // Tests only: wipe every table by dropping the schemas, then build them again.

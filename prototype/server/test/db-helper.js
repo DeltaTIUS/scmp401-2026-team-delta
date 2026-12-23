@@ -24,7 +24,7 @@ async function freshDatabase() {
   const pool = createPool(url.toString());
   const mfaKey = crypto.randomBytes(32).toString('hex');
   await createSchema(pool);
-  const links = await seed(pool, { demoPassword: 'Demo@1234', adminPassword: 'Admin@1234', key: Buffer.from(mfaKey, 'hex') });
+  const { links } = await seed(pool, { demoPassword: 'Demo@1234', adminPassword: 'Admin@1234', key: Buffer.from(mfaKey, 'hex') });
   return {
     pool,
     mfaKey,

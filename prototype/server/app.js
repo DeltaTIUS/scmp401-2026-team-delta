@@ -6,12 +6,14 @@
 
 const path = require('node:path');
 const net = require('node:net');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const crypto = require('node:crypto');
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { BCRYPT_COST } = require('./db');
 const { inTransaction } = require('./pg');
+const { registerMoneyRoutes } = require('./money');
 const totp = require('./totp');
 const rules = require('./rules');
 
@@ -75,8 +77,14 @@ function createApp({
   const key = mfaKey ? Buffer.from(mfaKey, 'hex') : undefined;
   const dummyHash = bcrypt.hashSync('not-a-real-password', BCRYPT_COST);
 
-  const rows = async (sql, args = [], c = pool) => (await c.query(sql, args)).rows;
-  const one = async (sql, args = [], c = pool) => (await c.query(sql, args)).rows[0];
+  // While a transaction is open, every query in it (also param() called from
+  // money.js) uses that transaction's connection. Asking the pool for a second
+  // connection there could wait forever when all connections are busy.
+  const txClient = new AsyncLocalStorage();
+  const current = () => txClient.getStore() ?? pool;
+  const withTx = (fn) => inTransaction(pool, (c) => txClient.run(c, () => fn(c)));
+  const rows = async (sql, args = [], c = current()) => (await c.query(sql, args)).rows;
+  const one = async (sql, args = [], c = current()) => (await c.query(sql, args)).rows[0];
 
   const param = async (k, c) => (await one('SELECT param_value FROM config.system_parameters WHERE param_key = $1', [k], c)).param_value;
   const savingsMinCents = async (c) => rules.toCents(await param('SAVINGS_MIN_BALANCE', c));
@@ -191,140 +199,6 @@ function createApp({
     }
   }
 
-  // ---- Money movement: one PostgreSQL transaction per request -----------------
-  //
-  // Both account rows are locked with SELECT ... FOR UPDATE, always in account_id
-  // order, so two opposite transfers queue instead of deadlocking. A second
-  // transfer from the same account waits for the first COMMIT, then reads the new
-  // balance and checks the rule again (M3 database section 4).
-
-  async function runMovement(c, p, ctx) {
-    if (await one('SELECT 1 FROM ledger.transactions WHERE request_id = $1', [p.requestId], c)) {
-      throw new ApiError(409, 'ERR_DUPLICATE_REQUEST', 'This request was already processed.');
-    }
-    const user = await getUser(p.userId, c);
-
-    let srcId = null;
-    if (p.sourceId !== undefined) {
-      if (!isUuid(p.sourceId)) throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Source account not found.');
-      srcId = p.sourceId.toLowerCase();
-    }
-    let dstId = null;
-    if (p.targetId !== undefined || p.targetNumber !== undefined) {
-      if (isUuid(p.targetId)) dstId = p.targetId.toLowerCase();
-      else if (typeof p.targetNumber === 'string' && /^\d{10}$/.test(p.targetNumber)) {
-        dstId = (await one('SELECT account_id FROM account.accounts WHERE account_number = $1', [p.targetNumber], c))?.account_id ?? null;
-      }
-      if (!dstId) throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Target account not found.');
-    }
-
-    const locked = await rows(`SELECT * FROM account.accounts WHERE account_id = ANY($1::uuid[])
-      ORDER BY account_id FOR UPDATE`, [[srcId, dstId].filter(Boolean)], c);
-    const src = srcId ? locked.find((a) => a.account_id === srcId) : null;
-    const dst = dstId ? locked.find((a) => a.account_id === dstId) : null;
-    if (srcId && (!src || src.user_id !== user.user_id || src.status === 'CLOSED')) {
-      throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Source account not found.');
-    }
-    if (dstId && (!dst || dst.status === 'CLOSED' || (p.ownTargetOnly && dst.user_id !== user.user_id))) {
-      throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Target account not found.');
-    }
-    if (src && dst && src.account_id === dst.account_id) {
-      throw new ApiError(400, 'ERR_SAME_ACCOUNT', 'Source and target must be different accounts.');
-    }
-    ctx.src = src;
-    ctx.dst = dst;
-
-    if (user.status === 'FROZEN' || (src && src.status === 'FROZEN')) {
-      throw new ApiError(403, 'ERR_ACCOUNT_FROZEN', 'This account is frozen. Please contact the bank.');
-    }
-    // Freezing sets the status of the customer, not of their accounts, so check the recipient's owner too.
-    const dstOwner = dst && await getUser(dst.user_id, c);
-    if (dst && (dst.status === 'FROZEN' || dstOwner.status === 'FROZEN')) {
-      throw new ApiError(403, 'ERR_ACCOUNT_FROZEN', 'The recipient account cannot receive money right now.');
-    }
-    if (src) {
-      const err = rules.checkDebit(src, p.amount, await savingsMinCents(c));
-      if (err) throw new ApiError(400, err.code, err.message);
-    }
-    const moveBalance = (accountId, cents) => c.query(
-      'UPDATE account.accounts SET balance = balance + $1::numeric / 100 WHERE account_id = $2', [cents, accountId]);
-    if (src) await moveBalance(src.account_id, -p.amount);
-    if (dst) await moveBalance(dst.account_id, p.amount);
-
-    let txType = p.kind;
-    if (p.kind === 'TRANSFER') txType = dst.user_id === user.user_id ? 'TRANSFER_INTERNAL' : 'TRANSFER_EXTERNAL';
-    const tx = await one(`INSERT INTO ledger.transactions (source_account_id, target_account_id, amount,
-      tx_type, status, request_id, initiated_by) VALUES ($1, $2, $3::numeric / 100, $4, 'COMPLETED', $5, $6)
-      RETURNING transaction_id, created_at`,
-    [src?.account_id ?? null, dst?.account_id ?? null, p.amount, txType, p.requestId, user.user_id], c);
-    // Audit row in the same transaction (like the M2 outbox): both or neither.
-    await audit(c, { req: p.req, actor: user.user_id, type: txType, accountId: (src ?? dst).account_id,
-      txId: tx.transaction_id, amount: p.amount });
-
-    const own = [src, dst].filter((a) => a && a.user_id === user.user_id);
-    const after = await rows('SELECT account_id, account_number, balance FROM account.accounts WHERE account_id = ANY($1::uuid[])',
-      [own.map((a) => a.account_id)], c);
-    return {
-      transactionId: tx.transaction_id,
-      type: txType,
-      from: src ? src.account_number : null,
-      to: dst ? dst.account_number : null,
-      amount: dollars(p.amount),
-      status: 'COMPLETED',
-      createdAt: tx.created_at,
-      balancesAfter: own.map((a) => {
-        const b = after.find((x) => x.account_id === a.account_id);
-        return { accountId: a.account_id, accountNumber: a.account_number, balance: dollars(b.balance) };
-      }),
-    };
-  }
-
-  // After a rollback, a separate small transaction records the FAILED attempt.
-  async function recordFailure(p, ctx, err) {
-    await inTransaction(pool, async (c) => {
-      let txId = null;
-      const exists = await one('SELECT 1 FROM ledger.transactions WHERE request_id = $1', [p.requestId], c);
-      if ((ctx.src || ctx.dst) && !exists) {
-        const txType = p.kind === 'TRANSFER'
-          ? (ctx.dst && ctx.dst.user_id !== p.userId ? 'TRANSFER_EXTERNAL' : 'TRANSFER_INTERNAL')
-          : p.kind;
-        txId = (await one(`INSERT INTO ledger.transactions (source_account_id, target_account_id, amount,
-          tx_type, status, failure_code, request_id, initiated_by)
-          VALUES ($1, $2, $3::numeric / 100, $4, 'FAILED', $5, $6, $7) RETURNING transaction_id`,
-        [ctx.src?.account_id ?? null, ctx.dst?.account_id ?? null, p.amount, txType, err.code, p.requestId, p.userId], c))
-          .transaction_id;
-      }
-      await audit(c, { req: p.req, actor: p.userId, type: `${p.kind}_FAILED`,
-        accountId: (ctx.src ?? ctx.dst)?.account_id ?? null, txId, amount: p.amount,
-        result: 'FAILURE', details: err.code });
-    }).catch((e) => console.error('could not record the failed attempt', e.message));
-  }
-
-  function idempotencyKey(req) {
-    const requestId = req.get('Idempotency-Key');
-    if (!requestId || !UUID_RE.test(requestId)) {
-      throw new ApiError(400, 'ERR_VALIDATION', 'Idempotency-Key header (UUID) is required.');
-    }
-    return requestId.toLowerCase();
-  }
-
-  async function moveMoney(req, p) {
-    const requestId = idempotencyKey(req);
-    const amount = rules.toCents(req.body?.amount);
-    if (amount === null) {
-      throw new ApiError(400, 'ERR_INVALID_AMOUNT', 'Amount must be a positive value with at most 2 decimals.');
-    }
-    const params = { ...p, req, requestId, amount, userId: req.user.user_id };
-    const ctx = {};
-    try {
-      return await inTransaction(pool, (c) => runMovement(c, params, ctx));
-    } catch (err) {
-      const e = toApiError(err);
-      if (e instanceof ApiError && e.code !== 'ERR_DUPLICATE_REQUEST') await recordFailure(params, ctx, e);
-      throw e;
-    }
-  }
-
   // ---- Routes --------------------------------------------------------------
 
   const app = express();
@@ -365,7 +239,7 @@ function createApp({
     const hash = await bcrypt.hash(password, BCRYPT_COST);
     const secretBytes = mfaMethod === 'TOTP' ? totp.newSecret() : null;
 
-    const userId = await inTransaction(pool, async (c) => {
+    const userId = await withTx(async (c) => {
       const { user_id: id } = await one(`INSERT INTO auth.users (full_name, email, phone, password_hash, role)
         VALUES ($1, $2, $3, $4, 'CUSTOMER') RETURNING user_id`, [fullName.trim(), normEmail, phone, hash], c);
       await c.query(`INSERT INTO auth.mfa_factors (user_id, method, secret_enc, is_verified)
@@ -393,7 +267,7 @@ function createApp({
       await audit(pool, { req, actor: user.user_id, type: 'MFA_ENROLL_FAILED', result: 'FAILURE' });
       throw new ApiError(401, 'ERR_INVALID_MFA', 'The verification code is not correct.');
     }
-    await inTransaction(pool, async (c) => {
+    await withTx(async (c) => {
       await c.query('UPDATE auth.mfa_factors SET is_verified = TRUE WHERE user_id = $1', [user.user_id]);
       await revoke(claims.jti, claims.exp, c);
       await audit(c, { req, actor: user.user_id, type: 'MFA_ENROLLED' });
@@ -478,84 +352,11 @@ function createApp({
     res.json(accounts.map((a) => accountView(a, minCents)));
   });
 
-  // Open a second account. Body: { type: 'SAVINGS' | 'CURRENT', openingDeposit }.
-  // Savings needs an opening deposit of at least B_min ($100.00, SR-2.3); it is
-  // recorded as a DEPOSIT in the ledger. One account of each type per customer.
-  api.post('/accounts', auth, requireRole('CUSTOMER'), async (req, res) => {
-    const { type, openingDeposit } = req.body ?? {};
-    if (!['SAVINGS', 'CURRENT'].includes(type)) {
-      throw new ApiError(400, 'ERR_VALIDATION', 'type must be SAVINGS or CURRENT.');
-    }
-    const requestId = idempotencyKey(req);
-    const deposit = openingDeposit === undefined || openingDeposit === 0 || openingDeposit === '0'
-      ? 0 : rules.toCents(openingDeposit);
-    if (deposit === null) {
-      throw new ApiError(400, 'ERR_INVALID_AMOUNT', 'Amount must be a positive value with at most 2 decimals.');
-    }
-    const result = await inTransaction(pool, async (c) => {
-      if (await one('SELECT 1 FROM ledger.transactions WHERE request_id = $1', [requestId], c)) {
-        throw new ApiError(409, 'ERR_DUPLICATE_REQUEST', 'This request was already processed.');
-      }
-      // Lock the customer row, so two requests at once can't both open the same type.
-      const user = await one('SELECT * FROM auth.users WHERE user_id = $1 FOR UPDATE', [req.user.user_id], c);
-      if (user.status === 'FROZEN') {
-        throw new ApiError(403, 'ERR_ACCOUNT_FROZEN', 'This account is frozen. Please contact the bank.');
-      }
-      if (await one(`SELECT 1 FROM account.accounts WHERE user_id = $1 AND account_type = $2 AND status <> 'CLOSED'`,
-        [user.user_id, type], c)) {
-        throw new ApiError(409, 'ERR_ACCOUNT_EXISTS', `You already have a ${type === 'SAVINGS' ? 'Savings' : 'Current'} account.`);
-      }
-      const minCents = await savingsMinCents(c);
-      if (type === 'SAVINGS' && deposit < minCents) {
-        throw new ApiError(400, 'ERR_INVALID_AMOUNT',
-          `A Savings account needs an opening deposit of at least $${(minCents / 100).toFixed(2)}.`);
-      }
-      const overdraft = type === 'CURRENT' ? rules.toCents(await param('OVERDRAFT_LIMIT_DEFAULT', c)) ?? 0 : 0;
-      const account = await one(`INSERT INTO account.accounts (account_number, user_id, account_type, balance, overdraft_limit)
-        VALUES ($1, $2, $3, $4::numeric / 100, $5::numeric / 100) RETURNING *`,
-      [await newAccountNumber(c), user.user_id, type, deposit, overdraft], c);
-      await audit(c, { req, actor: user.user_id, type: 'ACCOUNT_OPENED', accountId: account.account_id });
-      if (deposit > 0) {
-        const tx = await one(`INSERT INTO ledger.transactions (target_account_id, amount, tx_type, status,
-          request_id, initiated_by) VALUES ($1, $2::numeric / 100, 'DEPOSIT', 'COMPLETED', $3, $4) RETURNING transaction_id`,
-        [account.account_id, deposit, requestId, user.user_id], c);
-        await audit(c, { req, actor: user.user_id, type: 'DEPOSIT', accountId: account.account_id,
-          txId: tx.transaction_id, amount: deposit });
-      }
-      return accountView(account, minCents);
-    });
-    res.status(201).json(result);
-  });
-
-  // Body: { fromAccountId, toAccountId | toAccountNumber, amount, description? }
-  // toAccountId = internal (own accounts), toAccountNumber = external (CR-1).
-  api.post('/transfers', auth, requireRole('CUSTOMER'), async (req, res) => {
-    const { fromAccountId, toAccountId, toAccountNumber, description } = req.body ?? {};
-    if (typeof fromAccountId !== 'string' || (toAccountId === undefined && toAccountNumber === undefined)) {
-      throw new ApiError(400, 'ERR_VALIDATION', 'fromAccountId and toAccountId or toAccountNumber are required.');
-    }
-    if (description !== undefined && (typeof description !== 'string' || description.length > 140)) {
-      throw new ApiError(400, 'ERR_VALIDATION', 'description must be text of at most 140 characters.');
-    }
-    const receipt = await moveMoney(req, {
-      kind: 'TRANSFER', sourceId: fromAccountId,
-      targetId: toAccountId, targetNumber: toAccountId === undefined ? toAccountNumber : undefined,
-    });
-    // Shown on the receipt only; the ledger table has no description column.
-    res.status(201).json(description ? { ...receipt, description } : receipt);
-  });
-
-  // M2 endpoints kept: { accountId, amount }
-  api.post('/transactions/deposit', auth, requireRole('CUSTOMER'), async (req, res) => {
-    const { accountId } = req.body ?? {};
-    if (typeof accountId !== 'string') throw new ApiError(400, 'ERR_VALIDATION', 'accountId is required.');
-    res.status(201).json(await moveMoney(req, { kind: 'DEPOSIT', targetId: accountId, ownTargetOnly: true }));
-  });
-
-  api.post('/transactions/withdraw', auth, requireRole('CUSTOMER'), async (req, res) => {
-    const { accountId } = req.body ?? {};
-    if (typeof accountId !== 'string') throw new ApiError(400, 'ERR_VALIDATION', 'accountId is required.');
-    res.status(201).json(await moveMoney(req, { kind: 'WITHDRAWAL', sourceId: accountId }));
+  // Transfers, deposit, withdraw and open Savings: server/money.js (same
+  // transaction rules: FOR UPDATE in account_id order, Idempotency-Key, cents).
+  registerMoneyRoutes(api, {
+    db: { query: (text, params) => current().query(text, params), withTx },
+    auth, requireRole, audit, param, ApiError,
   });
 
   api.get('/transactions/history', auth, requireRole('CUSTOMER'), async (req, res) => {
@@ -630,7 +431,7 @@ function createApp({
     if (target.status === status) {
       throw new ApiError(409, 'ERR_ALREADY_IN_STATE', `User is already ${status}.`);
     }
-    await inTransaction(pool, async (c) => {
+    await withTx(async (c) => {
       await c.query('UPDATE auth.users SET status = $1 WHERE user_id = $2', [status, target.user_id]);
       await audit(c, { req, actor: req.user.user_id, type: status === 'FROZEN' ? 'USER_FROZEN' : 'USER_UNFROZEN',
         details: `user=${target.user_id}${reason ? `; reason=${reason}` : ''}` });
@@ -706,7 +507,7 @@ function createApp({
       throw new ApiError(400, 'ERR_VALIDATION', `value must be between ${rule.min} and ${rule.max}.`);
     }
     const text = String(raw).trim();
-    const updated = await inTransaction(pool, async (c) => {
+    const updated = await withTx(async (c) => {
       const p = await one(`UPDATE config.system_parameters SET param_value = $1, updated_by = $2, updated_at = now()
         WHERE param_key = $3 RETURNING *`, [text, req.user.user_id, old.param_key], c);
       await audit(c, { req, actor: req.user.user_id, type: 'PARAMETER_CHANGED',
@@ -739,7 +540,8 @@ function createApp({
 // PostgreSQL errors that have a meaning in the contract.
 function toApiError(err) {
   if (err instanceof ApiError) return err;
-  if (err.code === '55P03' || err.code === '40P01') { // lock wait over 3 s, deadlock: rolled back
+  if (err.code === '55P03' || err.code === '40P01' // lock wait over 3 s, deadlock: rolled back
+    || /timeout exceeded when trying to connect/i.test(err.message)) { // every pool connection busy
     return new ApiError(503, 'ERR_SERVICE_UNAVAILABLE', 'The system is busy. Please try again.');
   }
   if (err.code === '23505') { // a UNIQUE constraint caught two requests at the same moment

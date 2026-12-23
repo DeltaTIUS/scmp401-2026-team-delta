@@ -21,12 +21,13 @@ async function main() {
       await createSchema(pool);
       console.log('Tables created from schema.sql.');
     }
-    const links = await seed(pool, {
+    const { links, history } = await seed(pool, {
       demoPassword: process.env.DEMO_PASSWORD,
       adminPassword: process.env.ADMIN_PASSWORD,
     });
+    console.log(`Demo history rows added: ${history}.`);
     if (links.length === 0) {
-      console.log('Demo users already exist: nothing added.');
+      console.log('Demo users already exist: no users added.');
       return;
     }
     const file = process.env.TOTP_LINKS_FILE;

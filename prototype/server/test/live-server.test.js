@@ -166,7 +166,7 @@ test('five transfers at once cannot overdraw: row locks let only the ones that f
   assert.equal(after.find((a) => a.type === 'SAVINGS').balance, 1400);
 });
 
-test('open a Savings account: needs $100, one per customer, and the deposit is in the history', async () => {
+test('open Savings from the Current account, through the real login (money.js wired in)', async () => {
   const reg = await live('POST', '/auth/register', {
     body: { fullName: 'Savi Test', email: 'savi@test.bank', phone: '+9647500000779', password: 'Strong@123' },
   });
@@ -174,27 +174,27 @@ test('open a Savings account: needs $100, one per customer, and the deposit is i
     body: { mfaToken: reg.body.mfaToken, code: totp.currentCode(secretOf(reg.body.mfaSetup.otpauthUri)) },
   });
   const token = enrolled.body.accessToken;
+  const [current] = (await live('GET', '/accounts/me', { token })).body;
+  assert.equal(current.type, 'CURRENT');
+  assert.equal((await live('POST', '/transactions/deposit', { token, body: { accountId: current.accountId, amount: 300 } })).status, 201);
 
-  const tooSmall = await live('POST', '/accounts', { token, body: { type: 'SAVINGS', openingDeposit: 99.99 } });
-  assert.equal(tooSmall.status, 400);
-  assert.equal(tooSmall.body.error.code, 'ERR_INVALID_AMOUNT');
-
-  const key = crypto.randomUUID();
-  const opened = await live('POST', '/accounts', { token, key, body: { type: 'SAVINGS', openingDeposit: '150.00' } });
+  const opened = await other('POST', '/accounts', { token, body: { type: 'SAVINGS', fromAccountId: current.accountId, amount: '150.00' } });
   assert.equal(opened.status, 201);
   assert.equal(opened.body.type, 'SAVINGS');
   assert.equal(opened.body.balance, 150);
   assert.equal(opened.body.available, 50);
-  assert.match(opened.body.accountNumber, /^\d{10}$/);
 
-  const again = await live('POST', '/accounts', { token, key, body: { type: 'SAVINGS', openingDeposit: 150 } });
-  assert.equal(again.status, 409);
-  const second = await live('POST', '/accounts', { token, body: { type: 'SAVINGS', openingDeposit: 150 } });
+  const second = await live('POST', '/accounts', { token, body: { type: 'SAVINGS', fromAccountId: current.accountId, amount: 100 } });
   assert.equal(second.status, 409);
-  assert.equal(second.body.error.code, 'ERR_ACCOUNT_EXISTS');
+  const after = Object.fromEntries((await live('GET', '/accounts/me', { token })).body.map((a) => [a.type, a.balance]));
+  assert.deepEqual(after, { CURRENT: 150, SAVINGS: 150 });
+});
 
-  const history = await live('GET', '/transactions/history', { token });
-  assert.equal(history.body.total, 1);
-  assert.equal(history.body.items[0].type, 'DEPOSIT');
-  assert.equal((await live('GET', '/accounts/me', { token })).body.length, 2);
+test('the demo users have about 30 days of history for the chart', async () => {
+  const token = await login('sara@demo.bank', 'Demo@1234');
+  const history = (await live('GET', '/transactions/history?size=100', { token })).body;
+  assert.ok(history.total >= 10, `only ${history.total} rows`);
+  const oldest = new Date(history.items[history.items.length - 1].createdAt);
+  const days = (Date.now() - oldest.getTime()) / 86400000;
+  assert.ok(days > 25 && days < 32, `oldest row is ${days.toFixed(1)} days old`);
 });

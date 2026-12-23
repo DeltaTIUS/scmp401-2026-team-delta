@@ -28,7 +28,8 @@ function createPool(connectionString = process.env.DATABASE_URL) {
   // pg 9 will not. verify-full keeps the full check.
   connectionString = connectionString.replace(/sslmode=(require|prefer|verify-ca)\b/, 'sslmode=verify-full');
   // A serverless function serves one request at a time, so a few connections are enough.
-  return new Pool({ connectionString, max: 5, idleTimeoutMillis: 10000 });
+  // connectionTimeoutMillis: when every connection is busy, fail after 10 s (503) instead of waiting forever.
+  return new Pool({ connectionString, max: 5, idleTimeoutMillis: 10000, connectionTimeoutMillis: 10000 });
 }
 
 // Runs fn(client) inside one transaction on one connection: BEGIN ... COMMIT,
