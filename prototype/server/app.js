@@ -27,9 +27,10 @@ const STRONG_PASSWORD_RE = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8
 const TX_TYPES = ['DEPOSIT', 'WITHDRAWAL', 'TRANSFER_INTERNAL', 'TRANSFER_EXTERNAL', 'INTEREST'];
 
 // Requests per client IP per minute (contract 5.2: 429 ERR_RATE_LIMITED). Counted in
-// the database, so all server instances share the count. The lockout after wrong
-// passwords (MAX_FAILED_LOGINS) protects each account on top of this.
-const RATE_LIMITS = { login: 20, mfa: 20, register: 5 };
+// the database, so all server instances share the count. High on purpose: a whole
+// class on one Wi-Fi shares one IP. The lockout after wrong passwords
+// (MAX_FAILED_LOGINS) protects each account on top of this.
+const RATE_LIMITS = { login: 100, mfa: 100, register: 40 };
 
 const PARAM_RULES = {
   OVERDRAFT_LIMIT_DEFAULT: { min: 0, max: 500 },

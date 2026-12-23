@@ -208,7 +208,7 @@ test('above the limit of logins per minute from one IP: 429, counted across inst
   if (second >= 55) await new Promise((r) => setTimeout(r, (61 - second) * 1000));
   const tryLogin = (call) => call('POST', '/auth/login', { body: { email: 'nobody@test.bank', password: 'x' } });
   let res;
-  for (let i = 0; i < 4; i += 1) res = await tryLogin(other); // default limit (20): still a normal 401
+  for (let i = 0; i < 4; i += 1) res = await tryLogin(other); // default limit (100): still a normal 401
   assert.equal(res.status, 401);
   res = await tryLogin(limited); // the other instance's 4 logins count here too
   assert.equal(res.status, 429);
