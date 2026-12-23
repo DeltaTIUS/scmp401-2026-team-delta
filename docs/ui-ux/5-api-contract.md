@@ -27,6 +27,7 @@ This section is the contract between the web front end and the back end. Both si
 | POST | `/auth/mfa/verify` | public (needs `mfaToken`) | One-time code, second factor (SR-1.3); opens the session | 200 | 400, 401, 429 |
 | POST | `/auth/logout` | any | End the session | 204 | 401 |
 | GET | `/accounts/me` | CUSTOMER | Own accounts, balances and overdraft (UC-04) | 200 | 401, 403 |
+| POST | `/accounts` | CUSTOMER | Open a second account: Savings with an opening deposit of at least $100.00, or Current; one of each type | 201 | 400, 401, 403, 409 |
 | POST | `/transfers` | CUSTOMER | Atomic internal or external transfer (CR-1) | 201 | 400, 401, 403, 404, 409, 500, 503 |
 | POST | `/transactions/deposit` | CUSTOMER | Deposit (UC-05, from M2) | 201 | 400, 401, 403, 404, 409, 500, 503 |
 | POST | `/transactions/withdraw` | CUSTOMER | Withdrawal (UC-03, from M2) | 201 | 400, 401, 403, 404, 409, 500, 503 |
@@ -241,6 +242,7 @@ The front end decides what to show from `code`, never from `message`. `requestId
 | 409 | `ERR_EMAIL_TAKEN` | Email already registered | Mark the email field |
 | 409 | `ERR_PHONE_TAKEN` | Phone number already registered | Mark the phone field |
 | 409 | `ERR_ALREADY_IN_STATE` | Freeze an already frozen user (or unfreeze an active one) | Banner |
+| 409 | `ERR_ACCOUNT_EXISTS` | The customer already has an account of that type | Show the existing account |
 | 429 | `ERR_RATE_LIMITED` | Too many requests | "Try again in a minute" |
 | 500 | `ERR_INTERNAL` | Unexpected failure; nothing was changed | "Something went wrong. No money was moved." |
 | 503 | `ERR_SERVICE_UNAVAILABLE` | Busy (lock wait over 3 s) or a dependency is down (for example the SMS gateway); nothing was changed | "Try again later" |
@@ -255,7 +257,7 @@ The front end decides what to show from `code`, never from `message`. `requestId
 
 Registration works the same way: `POST /auth/register` → `201 {userId, mfaSetup, mfaToken}` (for TOTP the UI shows `otpauthUri` as a QR code) → `POST /auth/mfa/enroll/verify` with that `mfaToken` and the first code → `200 {accessToken, expiresIn}`. The enrollment `mfaToken` is what proves the caller just registered; a bare `userId` would let anyone guess codes for any user.
 
-In the prototype the MFA step is a mock: the code is always `123456`.
+The prototype checks real TOTP codes (RFC 6238: 6 digits, a new code every 30 seconds, one step of clock difference accepted). The TOTP secret is stored AES-256-GCM encrypted in `auth.mfa_factors.secret_enc`, with the key outside the database. The prototype has no SMS sender, so it offers TOTP only.
 
 ## 5.6 Trace to the Milestone 2 modules
 
@@ -264,7 +266,7 @@ The API is the driving adapter (REST controller) of the Milestone 2 hexagonal de
 | Endpoints | M2 module | Use case / port | Audit events |
 |---|---|---|---|
 | `/auth/register`, `/auth/mfa/enroll/verify`, `/auth/login`, `/auth/mfa/verify`, `/auth/logout` | **Auth Module** | `RegisterUseCase`, `LoginUseCase`, `VerifyMfaUseCase`, `SessionStore`, `OtpSender` | `LOGIN_SUCCESS`, `LOGIN_FAILED`, `ACCOUNT_LOCKED`, `MFA_FAILED`, `LOGOUT` |
-| `/accounts/me` | **Account Engine** | `GetBalanceUseCase`, `AccountRepository` | `BALANCE_INQUIRY` |
+| `/accounts/me`, `POST /accounts` | **Account Engine** | `GetBalanceUseCase`, `OpenAccountUseCase`, `AccountRepository` | `BALANCE_INQUIRY`, `ACCOUNT_OPENED` (and `DEPOSIT` for the opening deposit) |
 | `/transfers`, `/transactions/deposit`, `/transactions/withdraw`, `/transactions/history` | **Transaction Processor** (with the Account Engine's `AccountLockPort` for row locks) | `TransferUseCase`, `DepositUseCase`, `WithdrawUseCase`, `LedgerRepository` | `TRANSFER_INTERNAL`, `TRANSFER_EXTERNAL`, `DEPOSIT`, `WITHDRAWAL`; on failure `TRANSFER_FAILED`, `DEPOSIT_FAILED`, `WITHDRAWAL_FAILED` |
 | `/admin/users`, `/admin/users/{userId}/status`, `/admin/parameters` | Auth Module (users, status) and configuration | `FreezeUserUseCase`, `ParameterRepository` | `USER_FROZEN`, `USER_UNFROZEN`, `PARAMETER_CHANGED`, `ADMIN_LOGIN` |
 | `/admin/audit-logs` | **Audit Logger** (read side) | `AuditQueryUseCase` (read-only) | none (reading changes nothing) |

@@ -1,18 +1,20 @@
 'use strict';
 
-// Prototype API server: the contract in docs/ui-ux (base path /api/v1).
-// Production design is the Milestone 2 architecture (Spring Boot, PostgreSQL,
-// Redis, RabbitMQ); this server demonstrates the flows and the money rules.
+// API server: the contract in docs/ui-ux (base path /api/v1), on PostgreSQL.
+// It runs locally (npm start) or as a Vercel function (api/index.js), with the
+// database on Neon. The full production design is the Milestone 2 architecture.
 
 const path = require('node:path');
+const net = require('node:net');
 const crypto = require('node:crypto');
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { openDb, BCRYPT_COST } = require('./db');
+const { BCRYPT_COST } = require('./db');
+const { inTransaction } = require('./pg');
+const totp = require('./totp');
 const rules = require('./rules');
 
-const MFA_TEST_CODE = '123456'; // mock second factor for the prototype
 const ACCESS_TTL_SECONDS = 15 * 60;
 const MFA_TTL_SECONDS = 5 * 60;
 const MFA_MAX_ATTEMPTS = 3; // wrong codes before the mfaToken is cancelled
@@ -39,25 +41,8 @@ class ApiError extends Error {
   }
 }
 
-const nowIso = () => new Date().toISOString();
+const isUuid = (v) => typeof v === 'string' && UUID_RE.test(v);
 const dollars = rules.toDollars;
-
-function base32(buffer) {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-  let bits = 0;
-  let value = 0;
-  let out = '';
-  for (const byte of buffer) {
-    value = (value << 8) | byte;
-    bits += 8;
-    while (bits >= 5) {
-      out += alphabet[(value >>> (bits - 5)) & 31];
-      bits -= 5;
-    }
-  }
-  if (bits > 0) out += alphabet[(value << (5 - bits)) & 31];
-  return out;
-}
 
 function pageParams(query) {
   const page = query.page === undefined ? 0 : Number(query.page);
@@ -75,26 +60,46 @@ function dateParam(value, name) {
   return d.toISOString();
 }
 
-function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = process.env.JWT_SECRET } = {}) {
-  const db = openDb(dbFile);
-  // No secret in the repo: without JWT_SECRET a random one is made at start.
+function createApp({
+  pool,
+  jwtSecret = process.env.JWT_SECRET,
+  mfaKey = process.env.MFA_ENCRYPTION_KEY,
+  // Local development and tests only: a fixed code that also passes the second factor.
+  // Ignored on Vercel, so the live site always needs a real authenticator code.
+  devCode = process.env.VERCEL ? undefined : process.env.MFA_DEV_CODE,
+} = {}) {
+  if (!pool) throw new Error('createApp needs a PostgreSQL pool.');
+  if (!jwtSecret && process.env.VERCEL) throw new Error('JWT_SECRET is not set.');
+  // Without JWT_SECRET (local only) a random one is made at start.
   const secret = jwtSecret || crypto.randomBytes(32).toString('hex');
-  const revokedTokenIds = new Set(); // logged-out tokens
-  const wrongMfaCodes = new Map(); // mfaToken id -> wrong codes so far
+  const key = mfaKey ? Buffer.from(mfaKey, 'hex') : undefined;
   const dummyHash = bcrypt.hashSync('not-a-real-password', BCRYPT_COST);
 
-  const param = (key) => db.prepare('SELECT param_value FROM system_parameters WHERE param_key = ?')
-    .get(key).param_value;
-  const savingsMinCents = () => rules.toCents(param('SAVINGS_MIN_BALANCE'));
+  const rows = async (sql, args = [], c = pool) => (await c.query(sql, args)).rows;
+  const one = async (sql, args = [], c = pool) => (await c.query(sql, args)).rows[0];
 
-  function audit({ req, actor = null, type, accountId = null, txId = null, amount = null,
+  const param = async (k, c) => (await one('SELECT param_value FROM config.system_parameters WHERE param_key = $1', [k], c)).param_value;
+  const savingsMinCents = async (c) => rules.toCents(await param('SAVINGS_MIN_BALANCE', c));
+
+  // cents -> DECIMAL(15,2) in SQL: $n::numeric / 100 keeps it exact.
+  async function audit(c, { req, actor = null, type, accountId = null, txId = null, amount = null,
     result = 'SUCCESS', details = null }) {
-    const t = nowIso();
-    db.prepare(`INSERT INTO audit_logs (event_id, occurred_at, logged_at, actor_user_id, event_type,
+    await c.query(`INSERT INTO audit.audit_logs (event_id, occurred_at, actor_user_id, event_type,
       account_id, transaction_id, amount, result, ip_address, details)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(crypto.randomUUID(), t, t, actor, type, accountId, txId, amount, result,
-        req ? req.ip : null, details);
+      VALUES ($1, now(), $2, $3, $4, $5, $6::numeric / 100, $7, $8, $9)`,
+    [crypto.randomUUID(), actor, type, accountId, txId, amount, result, clientIp(req), details]);
+  }
+
+  function clientIp(req) {
+    const ip = req && req.ip;
+    return ip && net.isIP(ip.replace(/^::ffff:/, '')) ? ip : null;
+  }
+
+  // Logged-out and used-up tokens (a serverless host has no shared memory).
+  const isRevoked = async (jti) => Boolean(await one('SELECT 1 FROM auth.revoked_tokens WHERE token_id = $1', [jti]));
+  async function revoke(jti, exp, c = pool) {
+    await c.query(`INSERT INTO auth.revoked_tokens (token_id, expires_at) VALUES ($1, to_timestamp($2))
+      ON CONFLICT (token_id) DO NOTHING`, [jti, exp]);
   }
 
   function signAccess(user) {
@@ -107,16 +112,27 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
       { algorithm: 'HS256', expiresIn: MFA_TTL_SECONDS, jwtid: crypto.randomUUID() });
   }
 
-  function readStageToken(token, stage) {
+  async function readStageToken(token, stage) {
+    let claims;
     try {
-      const claims = jwt.verify(String(token || ''), secret, { algorithms: ['HS256'] });
-      if (claims.stage === stage && !revokedTokenIds.has(claims.jti)) return claims;
+      claims = jwt.verify(String(token || ''), secret, { algorithms: ['HS256'] });
     } catch (e) {
       if (e.name === 'TokenExpiredError') {
         throw new ApiError(401, 'ERR_SESSION_EXPIRED', 'The verification step expired. Please log in again.');
       }
     }
+    if (claims && claims.stage === stage && !(await isRevoked(claims.jti))) return claims;
     throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
+  }
+
+  const getUser = (userId, c) => (isUuid(userId) ? one('SELECT * FROM auth.users WHERE user_id = $1', [userId], c) : null);
+
+  async function codeIsValid(userId, code) {
+    if (devCode && String(code) === devCode) return true;
+    const factor = await one(`SELECT * FROM auth.mfa_factors WHERE user_id = $1 AND method = 'TOTP'
+      ORDER BY is_verified DESC, created_at DESC LIMIT 1`, [userId]);
+    if (!factor || !factor.secret_enc) return false;
+    return totp.verifyCode(totp.decryptSecret(factor.secret_enc, key), code);
   }
 
   const publicUser = (u) => ({ userId: u.user_id, fullName: u.full_name, role: u.role, status: u.status });
@@ -127,7 +143,7 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
 
   // Authorization: Bearer <JWT>. While the session is used, a fresh token is
   // returned in the X-Access-Token header (sliding 15 minute session).
-  function auth(req, res, next) {
+  async function auth(req, res, next) {
     const match = /^Bearer (\S+)$/.exec(req.get('Authorization') || '');
     if (!match) throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Missing bearer token.');
     let claims;
@@ -139,10 +155,10 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
       }
       throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Invalid token.');
     }
-    if (claims.stage !== 'access' || revokedTokenIds.has(claims.jti)) {
+    if (claims.stage !== 'access' || await isRevoked(claims.jti)) {
       throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Invalid token.');
     }
-    const user = db.prepare('SELECT * FROM users WHERE user_id = ?').get(claims.sub);
+    const user = await getUser(claims.sub);
     if (!user) throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Invalid token.');
     req.user = user;
     req.claims = claims;
@@ -168,39 +184,49 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
     status: a.status,
   });
 
-  // ---- Money movement: one SQLite transaction per request -----------------
+  async function newAccountNumber(c) {
+    for (;;) {
+      const number = String(crypto.randomInt(1000000000, 10000000000));
+      if (!(await one('SELECT 1 FROM account.accounts WHERE account_number = $1', [number], c))) return number;
+    }
+  }
+
+  // ---- Money movement: one PostgreSQL transaction per request -----------------
   //
-  // BEGIN IMMEDIATE takes the database write lock before the first read, so
-  // two transfers cannot interleave (SQLite has no row locks). PostgreSQL in
-  // production uses SELECT ... FOR UPDATE in account_id order instead.
+  // Both account rows are locked with SELECT ... FOR UPDATE, always in account_id
+  // order, so two opposite transfers queue instead of deadlocking. A second
+  // transfer from the same account waits for the first COMMIT, then reads the new
+  // balance and checks the rule again (M3 database section 4).
 
-  const getAccount = db.prepare('SELECT * FROM accounts WHERE account_id = ?');
-  const getAccountByNumber = db.prepare('SELECT * FROM accounts WHERE account_number = ?');
-  const addToBalance = db.prepare('UPDATE accounts SET balance = balance + ? WHERE account_id = ?');
-  const insertTx = db.prepare(`INSERT INTO transactions (transaction_id, source_account_id,
-    target_account_id, amount, tx_type, status, failure_code, request_id, initiated_by, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-
-  const runMovement = db.transaction((p, ctx) => {
-    if (db.prepare('SELECT 1 FROM transactions WHERE request_id = ?').get(p.requestId)) {
+  async function runMovement(c, p, ctx) {
+    if (await one('SELECT 1 FROM ledger.transactions WHERE request_id = $1', [p.requestId], c)) {
       throw new ApiError(409, 'ERR_DUPLICATE_REQUEST', 'This request was already processed.');
     }
-    const user = db.prepare('SELECT * FROM users WHERE user_id = ?').get(p.userId);
+    const user = await getUser(p.userId, c);
 
-    let src = null;
+    let srcId = null;
     if (p.sourceId !== undefined) {
-      src = typeof p.sourceId === 'string' ? getAccount.get(p.sourceId) : null;
-      if (!src || src.user_id !== user.user_id || src.status === 'CLOSED') {
-        throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Source account not found.');
-      }
+      if (!isUuid(p.sourceId)) throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Source account not found.');
+      srcId = p.sourceId.toLowerCase();
     }
-    let dst = null;
+    let dstId = null;
     if (p.targetId !== undefined || p.targetNumber !== undefined) {
-      if (typeof p.targetId === 'string') dst = getAccount.get(p.targetId);
-      else if (typeof p.targetNumber === 'string') dst = getAccountByNumber.get(p.targetNumber);
-      if (!dst || dst.status === 'CLOSED' || (p.ownTargetOnly && dst.user_id !== user.user_id)) {
-        throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Target account not found.');
+      if (isUuid(p.targetId)) dstId = p.targetId.toLowerCase();
+      else if (typeof p.targetNumber === 'string' && /^\d{10}$/.test(p.targetNumber)) {
+        dstId = (await one('SELECT account_id FROM account.accounts WHERE account_number = $1', [p.targetNumber], c))?.account_id ?? null;
       }
+      if (!dstId) throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Target account not found.');
+    }
+
+    const locked = await rows(`SELECT * FROM account.accounts WHERE account_id = ANY($1::uuid[])
+      ORDER BY account_id FOR UPDATE`, [[srcId, dstId].filter(Boolean)], c);
+    const src = srcId ? locked.find((a) => a.account_id === srcId) : null;
+    const dst = dstId ? locked.find((a) => a.account_id === dstId) : null;
+    if (srcId && (!src || src.user_id !== user.user_id || src.status === 'CLOSED')) {
+      throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Source account not found.');
+    }
+    if (dstId && (!dst || dst.status === 'CLOSED' || (p.ownTargetOnly && dst.user_id !== user.user_id))) {
+      throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Target account not found.');
     }
     if (src && dst && src.account_id === dst.account_id) {
       throw new ApiError(400, 'ERR_SAME_ACCOUNT', 'Source and target must be different accounts.');
@@ -212,77 +238,90 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
       throw new ApiError(403, 'ERR_ACCOUNT_FROZEN', 'This account is frozen. Please contact the bank.');
     }
     // Freezing sets the status of the customer, not of their accounts, so check the recipient's owner too.
-    const dstOwner = dst && db.prepare('SELECT status FROM users WHERE user_id = ?').get(dst.user_id);
+    const dstOwner = dst && await getUser(dst.user_id, c);
     if (dst && (dst.status === 'FROZEN' || dstOwner.status === 'FROZEN')) {
       throw new ApiError(403, 'ERR_ACCOUNT_FROZEN', 'The recipient account cannot receive money right now.');
     }
     if (src) {
-      const err = rules.checkDebit(src, p.amount, savingsMinCents());
+      const err = rules.checkDebit(src, p.amount, await savingsMinCents(c));
       if (err) throw new ApiError(400, err.code, err.message);
-      addToBalance.run(-p.amount, src.account_id);
     }
-    if (dst) addToBalance.run(p.amount, dst.account_id);
+    const moveBalance = (accountId, cents) => c.query(
+      'UPDATE account.accounts SET balance = balance + $1::numeric / 100 WHERE account_id = $2', [cents, accountId]);
+    if (src) await moveBalance(src.account_id, -p.amount);
+    if (dst) await moveBalance(dst.account_id, p.amount);
 
     let txType = p.kind;
     if (p.kind === 'TRANSFER') txType = dst.user_id === user.user_id ? 'TRANSFER_INTERNAL' : 'TRANSFER_EXTERNAL';
-    const txId = crypto.randomUUID();
-    const createdAt = nowIso();
-    insertTx.run(txId, src?.account_id ?? null, dst?.account_id ?? null, p.amount, txType,
-      'COMPLETED', null, p.requestId, user.user_id, createdAt);
+    const tx = await one(`INSERT INTO ledger.transactions (source_account_id, target_account_id, amount,
+      tx_type, status, request_id, initiated_by) VALUES ($1, $2, $3::numeric / 100, $4, 'COMPLETED', $5, $6)
+      RETURNING transaction_id, created_at`,
+    [src?.account_id ?? null, dst?.account_id ?? null, p.amount, txType, p.requestId, user.user_id], c);
     // Audit row in the same transaction (like the M2 outbox): both or neither.
-    audit({ req: p.req, actor: user.user_id, type: txType, accountId: (src ?? dst).account_id,
-      txId, amount: p.amount });
+    await audit(c, { req: p.req, actor: user.user_id, type: txType, accountId: (src ?? dst).account_id,
+      txId: tx.transaction_id, amount: p.amount });
 
     const own = [src, dst].filter((a) => a && a.user_id === user.user_id);
+    const after = await rows('SELECT account_id, account_number, balance FROM account.accounts WHERE account_id = ANY($1::uuid[])',
+      [own.map((a) => a.account_id)], c);
     return {
-      transactionId: txId,
+      transactionId: tx.transaction_id,
       type: txType,
       from: src ? src.account_number : null,
       to: dst ? dst.account_number : null,
       amount: dollars(p.amount),
       status: 'COMPLETED',
-      createdAt,
-      balancesAfter: own.map((a) => ({
-        accountId: a.account_id,
-        accountNumber: a.account_number,
-        balance: dollars(getAccount.get(a.account_id).balance),
-      })),
+      createdAt: tx.created_at,
+      balancesAfter: own.map((a) => {
+        const b = after.find((x) => x.account_id === a.account_id);
+        return { accountId: a.account_id, accountNumber: a.account_number, balance: dollars(b.balance) };
+      }),
     };
-  });
+  }
 
   // After a rollback, a separate small transaction records the FAILED attempt.
-  const recordFailure = db.transaction((p, ctx, err) => {
-    let txId = null;
-    const exists = db.prepare('SELECT 1 FROM transactions WHERE request_id = ?').get(p.requestId);
-    if ((ctx.src || ctx.dst) && !exists) {
-      txId = crypto.randomUUID();
-      const txType = p.kind === 'TRANSFER'
-        ? (ctx.dst && ctx.dst.user_id !== p.userId ? 'TRANSFER_EXTERNAL' : 'TRANSFER_INTERNAL')
-        : p.kind;
-      insertTx.run(txId, ctx.src?.account_id ?? null, ctx.dst?.account_id ?? null, p.amount, txType,
-        'FAILED', err.code, p.requestId, p.userId, nowIso());
-    }
-    audit({ req: p.req, actor: p.userId, type: `${p.kind}_FAILED`,
-      accountId: (ctx.src ?? ctx.dst)?.account_id ?? null, txId, amount: p.amount,
-      result: 'FAILURE', details: err.code });
-  });
+  async function recordFailure(p, ctx, err) {
+    await inTransaction(pool, async (c) => {
+      let txId = null;
+      const exists = await one('SELECT 1 FROM ledger.transactions WHERE request_id = $1', [p.requestId], c);
+      if ((ctx.src || ctx.dst) && !exists) {
+        const txType = p.kind === 'TRANSFER'
+          ? (ctx.dst && ctx.dst.user_id !== p.userId ? 'TRANSFER_EXTERNAL' : 'TRANSFER_INTERNAL')
+          : p.kind;
+        txId = (await one(`INSERT INTO ledger.transactions (source_account_id, target_account_id, amount,
+          tx_type, status, failure_code, request_id, initiated_by)
+          VALUES ($1, $2, $3::numeric / 100, $4, 'FAILED', $5, $6, $7) RETURNING transaction_id`,
+        [ctx.src?.account_id ?? null, ctx.dst?.account_id ?? null, p.amount, txType, err.code, p.requestId, p.userId], c))
+          .transaction_id;
+      }
+      await audit(c, { req: p.req, actor: p.userId, type: `${p.kind}_FAILED`,
+        accountId: (ctx.src ?? ctx.dst)?.account_id ?? null, txId, amount: p.amount,
+        result: 'FAILURE', details: err.code });
+    }).catch((e) => console.error('could not record the failed attempt', e.message));
+  }
 
-  function moveMoney(req, p) {
+  function idempotencyKey(req) {
     const requestId = req.get('Idempotency-Key');
     if (!requestId || !UUID_RE.test(requestId)) {
       throw new ApiError(400, 'ERR_VALIDATION', 'Idempotency-Key header (UUID) is required.');
     }
+    return requestId.toLowerCase();
+  }
+
+  async function moveMoney(req, p) {
+    const requestId = idempotencyKey(req);
     const amount = rules.toCents(req.body?.amount);
     if (amount === null) {
       throw new ApiError(400, 'ERR_INVALID_AMOUNT', 'Amount must be a positive value with at most 2 decimals.');
     }
-    const params = { ...p, req, requestId: requestId.toLowerCase(), amount, userId: req.user.user_id };
+    const params = { ...p, req, requestId, amount, userId: req.user.user_id };
     const ctx = {};
     try {
-      return runMovement.immediate(params, ctx);
+      return await inTransaction(pool, (c) => runMovement(c, params, ctx));
     } catch (err) {
-      if (err instanceof ApiError && err.code !== 'ERR_DUPLICATE_REQUEST') recordFailure(params, ctx, err);
-      throw err;
+      const e = toApiError(err);
+      if (e instanceof ApiError && e.code !== 'ERR_DUPLICATE_REQUEST') await recordFailure(params, ctx, e);
+      throw e;
     }
   }
 
@@ -290,7 +329,7 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
 
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 'loopback');
+  app.set('trust proxy', process.env.VERCEL ? true : 'loopback');
   app.use(express.json({ limit: '10kb' }));
   app.use((req, res, next) => {
     req.requestId = crypto.randomUUID();
@@ -309,59 +348,56 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
       || !['TOTP', 'SMS'].includes(mfaMethod) || typeof password !== 'string') {
       throw new ApiError(400, 'ERR_VALIDATION', 'Please check your name, email, phone and MFA method.');
     }
+    if (mfaMethod === 'SMS' && !devCode) {
+      throw new ApiError(400, 'ERR_VALIDATION', 'SMS codes are not available. Please use an authenticator app.');
+    }
     if (!STRONG_PASSWORD_RE.test(password)) {
       throw new ApiError(400, 'ERR_WEAK_PASSWORD',
         'Password needs 8+ characters with upper and lower case, a digit and a symbol.');
     }
     const normEmail = email.trim().toLowerCase();
-    if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(normEmail)) {
+    if (await one('SELECT 1 FROM auth.users WHERE email = $1', [normEmail])) {
       throw new ApiError(409, 'ERR_EMAIL_TAKEN', 'An account with this email already exists.');
     }
-    if (db.prepare('SELECT 1 FROM users WHERE phone = ?').get(phone)) {
+    if (await one('SELECT 1 FROM auth.users WHERE phone = $1', [phone])) {
       throw new ApiError(409, 'ERR_PHONE_TAKEN', 'An account with this phone number already exists.');
     }
     const hash = await bcrypt.hash(password, BCRYPT_COST);
-    const userId = crypto.randomUUID();
-    const secretBytes = mfaMethod === 'TOTP' ? crypto.randomBytes(20) : null;
+    const secretBytes = mfaMethod === 'TOTP' ? totp.newSecret() : null;
 
-    db.transaction(() => {
-      db.prepare(`INSERT INTO users (user_id, full_name, email, phone, password_hash, role)
-        VALUES (?, ?, ?, ?, ?, 'CUSTOMER')`).run(userId, fullName.trim(), normEmail, phone, hash);
-      // Prototype only: production encrypts the TOTP secret with AES-256.
-      db.prepare(`INSERT INTO mfa_factors (factor_id, user_id, method, secret_enc, is_verified)
-        VALUES (?, ?, ?, ?, 0)`).run(crypto.randomUUID(), userId, mfaMethod, secretBytes);
-      let number;
-      do {
-        number = String(crypto.randomInt(1000000000, 10000000000));
-      } while (getAccountByNumber.get(number));
-      const overdraft = rules.toCents(param('OVERDRAFT_LIMIT_DEFAULT')) ?? 0;
-      db.prepare(`INSERT INTO accounts (account_id, account_number, user_id, account_type, balance,
-        overdraft_limit) VALUES (?, ?, ?, 'CURRENT', 0, ?)`).run(crypto.randomUUID(), number, userId, overdraft);
-      audit({ req, actor: userId, type: 'USER_REGISTERED' });
-    })();
+    const userId = await inTransaction(pool, async (c) => {
+      const { user_id: id } = await one(`INSERT INTO auth.users (full_name, email, phone, password_hash, role)
+        VALUES ($1, $2, $3, $4, 'CUSTOMER') RETURNING user_id`, [fullName.trim(), normEmail, phone, hash], c);
+      await c.query(`INSERT INTO auth.mfa_factors (user_id, method, secret_enc, is_verified)
+        VALUES ($1, $2, $3, FALSE)`, [id, mfaMethod, secretBytes && totp.encryptSecret(secretBytes, key)]);
+      const overdraft = rules.toCents(await param('OVERDRAFT_LIMIT_DEFAULT', c)) ?? 0;
+      await c.query(`INSERT INTO account.accounts (account_number, user_id, account_type, balance, overdraft_limit)
+        VALUES ($1, $2, 'CURRENT', 0, $3::numeric / 100)`, [await newAccountNumber(c), id, overdraft]);
+      await audit(c, { req, actor: id, type: 'USER_REGISTERED' });
+      return id;
+    });
 
-    const otpauthUri = secretBytes
-      ? `otpauth://totp/DeltaBank:${encodeURIComponent(normEmail)}?secret=${base32(secretBytes)}&issuer=DeltaBank`
-      : null;
     res.status(201).json({
       userId,
-      mfaSetup: { method: mfaMethod, otpauthUri },
+      mfaSetup: { method: mfaMethod, otpauthUri: secretBytes ? totp.otpauthUri(secretBytes, normEmail) : null },
       mfaToken: signStage({ user_id: userId }, 'enroll'),
     });
   });
 
-  api.post('/auth/mfa/enroll/verify', (req, res) => {
+  api.post('/auth/mfa/enroll/verify', async (req, res) => {
     const { mfaToken, code } = req.body ?? {};
-    const claims = readStageToken(mfaToken, 'enroll');
-    const user = db.prepare('SELECT * FROM users WHERE user_id = ?').get(claims.sub);
+    const claims = await readStageToken(mfaToken, 'enroll');
+    const user = await getUser(claims.sub);
     if (!user) throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
-    if (String(code) !== MFA_TEST_CODE) {
-      audit({ req, actor: user.user_id, type: 'MFA_ENROLL_FAILED', result: 'FAILURE' });
+    if (!(await codeIsValid(user.user_id, code))) {
+      await audit(pool, { req, actor: user.user_id, type: 'MFA_ENROLL_FAILED', result: 'FAILURE' });
       throw new ApiError(401, 'ERR_INVALID_MFA', 'The verification code is not correct.');
     }
-    db.prepare('UPDATE mfa_factors SET is_verified = 1 WHERE user_id = ?').run(user.user_id);
-    revokedTokenIds.add(claims.jti);
-    audit({ req, actor: user.user_id, type: 'MFA_ENROLLED' });
+    await inTransaction(pool, async (c) => {
+      await c.query('UPDATE auth.mfa_factors SET is_verified = TRUE WHERE user_id = $1', [user.user_id]);
+      await revoke(claims.jti, claims.exp, c);
+      await audit(c, { req, actor: user.user_id, type: 'MFA_ENROLLED' });
+    });
     res.json(sessionResponse(user));
   });
 
@@ -370,75 +406,130 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
     if (typeof email !== 'string' || typeof password !== 'string') {
       throw new ApiError(400, 'ERR_VALIDATION', 'Email and password are required.');
     }
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase());
+    const user = await one('SELECT * FROM auth.users WHERE email = $1', [email.trim().toLowerCase()]);
     if (!user) {
       await bcrypt.compare(password, dummyHash); // same timing as a real user
-      audit({ req, type: 'LOGIN_FAILED', result: 'FAILURE', details: 'unknown email' });
+      await audit(pool, { req, type: 'LOGIN_FAILED', result: 'FAILURE', details: 'unknown email' });
       throw new ApiError(401, 'ERR_INVALID_CREDENTIALS', 'Email or password is incorrect.');
     }
-    if (user.locked_until && user.locked_until > nowIso()) {
-      audit({ req, actor: user.user_id, type: 'LOGIN_BLOCKED', result: 'FAILURE' });
+    if (user.locked_until && user.locked_until > new Date()) {
+      await audit(pool, { req, actor: user.user_id, type: 'LOGIN_BLOCKED', result: 'FAILURE' });
       throw new ApiError(403, 'ERR_ACCOUNT_LOCKED', 'Too many failed attempts. Try again later.');
     }
     if (!(await bcrypt.compare(password, user.password_hash))) {
-      const failed = user.failed_login_count + 1;
-      if (failed >= Number(param('MAX_FAILED_LOGINS'))) {
-        const until = new Date(Date.now() + Number(param('LOCKOUT_MINUTES')) * 60000).toISOString();
-        db.prepare(`UPDATE users SET failed_login_count = 0, locked_until = ?,
-          status = CASE status WHEN 'ACTIVE' THEN 'LOCKED' ELSE status END WHERE user_id = ?`)
-          .run(until, user.user_id);
-        audit({ req, actor: user.user_id, type: 'ACCOUNT_LOCKED', result: 'FAILURE' });
+      // Counted in the database in one statement, so two requests at once can't both miss a failure.
+      const { failed_login_count: failed } = await one(`UPDATE auth.users
+        SET failed_login_count = failed_login_count + 1 WHERE user_id = $1 RETURNING failed_login_count`, [user.user_id]);
+      if (failed >= Number(await param('MAX_FAILED_LOGINS'))) {
+        await pool.query(`UPDATE auth.users SET failed_login_count = 0,
+          locked_until = now() + make_interval(mins => $1::int),
+          status = CASE status WHEN 'ACTIVE' THEN 'LOCKED' ELSE status END WHERE user_id = $2`,
+        [Number(await param('LOCKOUT_MINUTES')), user.user_id]);
+        await audit(pool, { req, actor: user.user_id, type: 'ACCOUNT_LOCKED', result: 'FAILURE' });
         throw new ApiError(403, 'ERR_ACCOUNT_LOCKED', 'Too many failed attempts. Try again later.');
       }
-      db.prepare('UPDATE users SET failed_login_count = ? WHERE user_id = ?').run(failed, user.user_id);
-      audit({ req, actor: user.user_id, type: 'LOGIN_FAILED', result: 'FAILURE' });
+      await audit(pool, { req, actor: user.user_id, type: 'LOGIN_FAILED', result: 'FAILURE' });
       throw new ApiError(401, 'ERR_INVALID_CREDENTIALS', 'Email or password is incorrect.');
     }
-    db.prepare(`UPDATE users SET failed_login_count = 0, locked_until = NULL,
-      status = CASE status WHEN 'LOCKED' THEN 'ACTIVE' ELSE status END WHERE user_id = ?`).run(user.user_id);
+    await pool.query(`UPDATE auth.users SET failed_login_count = 0, locked_until = NULL,
+      status = CASE status WHEN 'LOCKED' THEN 'ACTIVE' ELSE status END WHERE user_id = $1`, [user.user_id]);
     res.json({ mfaRequired: true, mfaToken: signStage(user, 'mfa') });
   });
 
-  api.post('/auth/mfa/verify', (req, res) => {
+  api.post('/auth/mfa/verify', async (req, res) => {
     const { mfaToken, code } = req.body ?? {};
-    const claims = readStageToken(mfaToken, 'mfa');
-    const user = db.prepare('SELECT * FROM users WHERE user_id = ?').get(claims.sub);
+    const claims = await readStageToken(mfaToken, 'mfa');
+    const user = await getUser(claims.sub);
     if (!user) throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
-    if (String(code) !== MFA_TEST_CODE) {
-      audit({ req, actor: user.user_id, type: 'MFA_FAILED', result: 'FAILURE' });
-      const wrong = (wrongMfaCodes.get(claims.jti) ?? 0) + 1;
-      wrongMfaCodes.set(claims.jti, wrong);
+    if (!(await codeIsValid(user.user_id, code))) {
+      await audit(pool, { req, actor: user.user_id, type: 'MFA_FAILED', result: 'FAILURE' });
+      const { wrong_codes: wrong } = await one(`INSERT INTO auth.mfa_attempts (token_id, wrong_codes, expires_at)
+        VALUES ($1, 1, to_timestamp($2)) ON CONFLICT (token_id)
+        DO UPDATE SET wrong_codes = auth.mfa_attempts.wrong_codes + 1 RETURNING wrong_codes`, [claims.jti, claims.exp]);
       if (wrong >= MFA_MAX_ATTEMPTS) {
-        wrongMfaCodes.delete(claims.jti);
-        revokedTokenIds.add(claims.jti); // contract 5.5: start again from the login
+        await revoke(claims.jti, claims.exp); // contract 5.5: start again from the login
         throw new ApiError(401, 'ERR_INVALID_MFA', 'Too many wrong codes. Please log in again.');
       }
       throw new ApiError(401, 'ERR_INVALID_MFA', 'The verification code is not correct.');
     }
-    wrongMfaCodes.delete(claims.jti);
-    revokedTokenIds.add(claims.jti); // the MFA token works once
-    audit({ req, actor: user.user_id, type: user.role === 'ADMIN' ? 'ADMIN_LOGIN' : 'LOGIN_SUCCESS' });
+    // The MFA token works once. Revoking it first means two requests with the same token can't both log in.
+    const { rowCount } = await pool.query(`INSERT INTO auth.revoked_tokens (token_id, expires_at)
+      VALUES ($1, to_timestamp($2)) ON CONFLICT (token_id) DO NOTHING`, [claims.jti, claims.exp]);
+    if (rowCount === 0) throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
+    await audit(pool, { req, actor: user.user_id, type: user.role === 'ADMIN' ? 'ADMIN_LOGIN' : 'LOGIN_SUCCESS' });
     res.json(sessionResponse(user));
   });
 
-  api.post('/auth/logout', auth, (req, res) => {
-    revokedTokenIds.add(req.claims.jti);
-    audit({ req, actor: req.user.user_id, type: 'LOGOUT' });
+  api.post('/auth/logout', auth, async (req, res) => {
+    await revoke(req.claims.jti, req.claims.exp);
+    // Keep the two session tables small: expired rows are no longer needed.
+    await pool.query('DELETE FROM auth.revoked_tokens WHERE expires_at < now()');
+    await pool.query('DELETE FROM auth.mfa_attempts WHERE expires_at < now()');
+    await audit(pool, { req, actor: req.user.user_id, type: 'LOGOUT' });
     res.removeHeader('X-Access-Token');
     res.status(204).end();
   });
 
-  api.get('/accounts/me', auth, requireRole('CUSTOMER'), (req, res) => {
-    const minCents = savingsMinCents();
-    const accounts = db.prepare(`SELECT * FROM accounts WHERE user_id = ? AND status <> 'CLOSED'
-      ORDER BY account_type, account_number`).all(req.user.user_id);
-    audit({ req, actor: req.user.user_id, type: 'BALANCE_INQUIRY' });
+  api.get('/accounts/me', auth, requireRole('CUSTOMER'), async (req, res) => {
+    const minCents = await savingsMinCents();
+    const accounts = await rows(`SELECT * FROM account.accounts WHERE user_id = $1 AND status <> 'CLOSED'
+      ORDER BY account_type, account_number`, [req.user.user_id]);
+    await audit(pool, { req, actor: req.user.user_id, type: 'BALANCE_INQUIRY' });
     res.json(accounts.map((a) => accountView(a, minCents)));
+  });
+
+  // Open a second account. Body: { type: 'SAVINGS' | 'CURRENT', openingDeposit }.
+  // Savings needs an opening deposit of at least B_min ($100.00, SR-2.3); it is
+  // recorded as a DEPOSIT in the ledger. One account of each type per customer.
+  api.post('/accounts', auth, requireRole('CUSTOMER'), async (req, res) => {
+    const { type, openingDeposit } = req.body ?? {};
+    if (!['SAVINGS', 'CURRENT'].includes(type)) {
+      throw new ApiError(400, 'ERR_VALIDATION', 'type must be SAVINGS or CURRENT.');
+    }
+    const requestId = idempotencyKey(req);
+    const deposit = openingDeposit === undefined || openingDeposit === 0 || openingDeposit === '0'
+      ? 0 : rules.toCents(openingDeposit);
+    if (deposit === null) {
+      throw new ApiError(400, 'ERR_INVALID_AMOUNT', 'Amount must be a positive value with at most 2 decimals.');
+    }
+    const result = await inTransaction(pool, async (c) => {
+      if (await one('SELECT 1 FROM ledger.transactions WHERE request_id = $1', [requestId], c)) {
+        throw new ApiError(409, 'ERR_DUPLICATE_REQUEST', 'This request was already processed.');
+      }
+      // Lock the customer row, so two requests at once can't both open the same type.
+      const user = await one('SELECT * FROM auth.users WHERE user_id = $1 FOR UPDATE', [req.user.user_id], c);
+      if (user.status === 'FROZEN') {
+        throw new ApiError(403, 'ERR_ACCOUNT_FROZEN', 'This account is frozen. Please contact the bank.');
+      }
+      if (await one(`SELECT 1 FROM account.accounts WHERE user_id = $1 AND account_type = $2 AND status <> 'CLOSED'`,
+        [user.user_id, type], c)) {
+        throw new ApiError(409, 'ERR_ACCOUNT_EXISTS', `You already have a ${type === 'SAVINGS' ? 'Savings' : 'Current'} account.`);
+      }
+      const minCents = await savingsMinCents(c);
+      if (type === 'SAVINGS' && deposit < minCents) {
+        throw new ApiError(400, 'ERR_INVALID_AMOUNT',
+          `A Savings account needs an opening deposit of at least $${(minCents / 100).toFixed(2)}.`);
+      }
+      const overdraft = type === 'CURRENT' ? rules.toCents(await param('OVERDRAFT_LIMIT_DEFAULT', c)) ?? 0 : 0;
+      const account = await one(`INSERT INTO account.accounts (account_number, user_id, account_type, balance, overdraft_limit)
+        VALUES ($1, $2, $3, $4::numeric / 100, $5::numeric / 100) RETURNING *`,
+      [await newAccountNumber(c), user.user_id, type, deposit, overdraft], c);
+      await audit(c, { req, actor: user.user_id, type: 'ACCOUNT_OPENED', accountId: account.account_id });
+      if (deposit > 0) {
+        const tx = await one(`INSERT INTO ledger.transactions (target_account_id, amount, tx_type, status,
+          request_id, initiated_by) VALUES ($1, $2::numeric / 100, 'DEPOSIT', 'COMPLETED', $3, $4) RETURNING transaction_id`,
+        [account.account_id, deposit, requestId, user.user_id], c);
+        await audit(c, { req, actor: user.user_id, type: 'DEPOSIT', accountId: account.account_id,
+          txId: tx.transaction_id, amount: deposit });
+      }
+      return accountView(account, minCents);
+    });
+    res.status(201).json(result);
   });
 
   // Body: { fromAccountId, toAccountId | toAccountNumber, amount, description? }
   // toAccountId = internal (own accounts), toAccountNumber = external (CR-1).
-  api.post('/transfers', auth, requireRole('CUSTOMER'), (req, res) => {
+  api.post('/transfers', auth, requireRole('CUSTOMER'), async (req, res) => {
     const { fromAccountId, toAccountId, toAccountNumber, description } = req.body ?? {};
     if (typeof fromAccountId !== 'string' || (toAccountId === undefined && toAccountNumber === undefined)) {
       throw new ApiError(400, 'ERR_VALIDATION', 'fromAccountId and toAccountId or toAccountNumber are required.');
@@ -446,7 +537,7 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
     if (description !== undefined && (typeof description !== 'string' || description.length > 140)) {
       throw new ApiError(400, 'ERR_VALIDATION', 'description must be text of at most 140 characters.');
     }
-    const receipt = moveMoney(req, {
+    const receipt = await moveMoney(req, {
       kind: 'TRANSFER', sourceId: fromAccountId,
       targetId: toAccountId, targetNumber: toAccountId === undefined ? toAccountNumber : undefined,
     });
@@ -455,19 +546,19 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
   });
 
   // M2 endpoints kept: { accountId, amount }
-  api.post('/transactions/deposit', auth, requireRole('CUSTOMER'), (req, res) => {
+  api.post('/transactions/deposit', auth, requireRole('CUSTOMER'), async (req, res) => {
     const { accountId } = req.body ?? {};
     if (typeof accountId !== 'string') throw new ApiError(400, 'ERR_VALIDATION', 'accountId is required.');
-    res.status(201).json(moveMoney(req, { kind: 'DEPOSIT', targetId: accountId, ownTargetOnly: true }));
+    res.status(201).json(await moveMoney(req, { kind: 'DEPOSIT', targetId: accountId, ownTargetOnly: true }));
   });
 
-  api.post('/transactions/withdraw', auth, requireRole('CUSTOMER'), (req, res) => {
+  api.post('/transactions/withdraw', auth, requireRole('CUSTOMER'), async (req, res) => {
     const { accountId } = req.body ?? {};
     if (typeof accountId !== 'string') throw new ApiError(400, 'ERR_VALIDATION', 'accountId is required.');
-    res.status(201).json(moveMoney(req, { kind: 'WITHDRAWAL', sourceId: accountId }));
+    res.status(201).json(await moveMoney(req, { kind: 'WITHDRAWAL', sourceId: accountId }));
   });
 
-  api.get('/transactions/history', auth, requireRole('CUSTOMER'), (req, res) => {
+  api.get('/transactions/history', auth, requireRole('CUSTOMER'), async (req, res) => {
     const { accountId, type } = req.query;
     const { page, size } = pageParams(req.query);
     const from = dateParam(req.query.from, 'from');
@@ -475,33 +566,33 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
     if (type !== undefined && !TX_TYPES.includes(type)) {
       throw new ApiError(400, 'ERR_VALIDATION', `type must be one of ${TX_TYPES.join(', ')}.`);
     }
-    const ownIds = db.prepare('SELECT account_id FROM accounts WHERE user_id = ?')
-      .all(req.user.user_id).map((a) => a.account_id);
+    const ownIds = (await rows('SELECT account_id FROM account.accounts WHERE user_id = $1', [req.user.user_id]))
+      .map((a) => a.account_id);
     let ids = ownIds;
     if (accountId !== undefined) {
-      if (!ownIds.includes(accountId)) throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Account not found.');
-      ids = [accountId];
+      const wanted = String(accountId).toLowerCase();
+      if (!ownIds.includes(wanted)) throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'Account not found.');
+      ids = [wanted];
     }
     if (ids.length === 0) return res.json({ items: [], page, size, total: 0 });
 
-    const marks = ids.map(() => '?').join(',');
-    const where = [`(t.source_account_id IN (${marks}) OR t.target_account_id IN (${marks}))`];
-    const args = [...ids, ...ids];
-    if (type) { where.push('t.tx_type = ?'); args.push(type); }
-    if (from) { where.push('t.created_at >= ?'); args.push(from); }
-    if (to) { where.push('t.created_at <= ?'); args.push(to); }
+    const args = [ids];
+    const where = ['(t.source_account_id = ANY($1::uuid[]) OR t.target_account_id = ANY($1::uuid[]))'];
+    if (type) { args.push(type); where.push(`t.tx_type = $${args.length}`); }
+    if (from) { args.push(from); where.push(`t.created_at >= $${args.length}`); }
+    if (to) { args.push(to); where.push(`t.created_at <= $${args.length}`); }
     const sqlWhere = where.join(' AND ');
-    const { total } = db.prepare(`SELECT COUNT(*) AS total FROM transactions t WHERE ${sqlWhere}`).get(...args);
-    const rows = db.prepare(`SELECT t.*, s.account_number AS src_number, s.user_id AS src_user,
+    const { total } = await one(`SELECT COUNT(*) AS total FROM ledger.transactions t WHERE ${sqlWhere}`, args);
+    const items = await rows(`SELECT t.*, s.account_number AS src_number, s.user_id AS src_user,
         d.account_number AS dst_number, d.user_id AS dst_user
-      FROM transactions t
-      LEFT JOIN accounts s ON s.account_id = t.source_account_id
-      LEFT JOIN accounts d ON d.account_id = t.target_account_id
-      WHERE ${sqlWhere} ORDER BY t.created_at DESC, t.transaction_id LIMIT ? OFFSET ?`)
-      .all(...args, size, page * size);
+      FROM ledger.transactions t
+      LEFT JOIN account.accounts s ON s.account_id = t.source_account_id
+      LEFT JOIN account.accounts d ON d.account_id = t.target_account_id
+      WHERE ${sqlWhere} ORDER BY t.created_at DESC, t.transaction_id
+      LIMIT $${args.length + 1} OFFSET $${args.length + 2}`, [...args, size, page * size]);
     const me = req.user.user_id;
     res.json({
-      items: rows.map((t) => ({
+      items: items.map((t) => ({
         transactionId: t.transaction_id,
         type: t.tx_type,
         from: t.src_number,
@@ -518,59 +609,60 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
 
   // ---- Admin (CR-3). Every admin action is audited (PO condition D1a). ----
 
-  api.get('/admin/users', auth, requireRole('ADMIN'), (req, res) => {
+  api.get('/admin/users', auth, requireRole('ADMIN'), async (req, res) => {
     const q = `%${String(req.query.query ?? '').trim().toLowerCase()}%`;
-    const users = db.prepare(`SELECT * FROM users WHERE lower(full_name) LIKE ? OR email LIKE ?
-      ORDER BY full_name LIMIT 100`).all(q, q);
+    const users = await rows(`SELECT * FROM auth.users WHERE lower(full_name) LIKE $1 OR email LIKE $1
+      ORDER BY full_name LIMIT 100`, [q]);
     res.json({
       items: users.map((u) => ({ ...publicUser(u), email: u.email, phone: u.phone, createdAt: u.created_at })),
     });
   });
 
-  api.patch('/admin/users/:userId/status', auth, requireRole('ADMIN'), (req, res) => {
+  api.patch('/admin/users/:userId/status', auth, requireRole('ADMIN'), async (req, res) => {
     const { status, reason = null } = req.body ?? {};
     if (!['FROZEN', 'ACTIVE'].includes(status) || (reason !== null && typeof reason !== 'string')
       || (reason && reason.length > 200)) {
       throw new ApiError(400, 'ERR_VALIDATION', 'status must be FROZEN or ACTIVE; reason max 200 characters.');
     }
-    const target = db.prepare('SELECT * FROM users WHERE user_id = ?').get(req.params.userId);
+    const target = await getUser(req.params.userId);
     if (!target) throw new ApiError(404, 'ERR_USER_NOT_FOUND', 'User not found.');
     if (target.role !== 'CUSTOMER') throw new ApiError(400, 'ERR_VALIDATION', 'Only customers can be frozen.');
     if (target.status === status) {
       throw new ApiError(409, 'ERR_ALREADY_IN_STATE', `User is already ${status}.`);
     }
-    db.transaction(() => {
-      db.prepare('UPDATE users SET status = ? WHERE user_id = ?').run(status, target.user_id);
-      audit({ req, actor: req.user.user_id, type: status === 'FROZEN' ? 'USER_FROZEN' : 'USER_UNFROZEN',
+    await inTransaction(pool, async (c) => {
+      await c.query('UPDATE auth.users SET status = $1 WHERE user_id = $2', [status, target.user_id]);
+      await audit(c, { req, actor: req.user.user_id, type: status === 'FROZEN' ? 'USER_FROZEN' : 'USER_UNFROZEN',
         details: `user=${target.user_id}${reason ? `; reason=${reason}` : ''}` });
-    })();
+    });
     res.json(publicUser({ ...target, status }));
   });
 
   // Read only: there is no endpoint that edits or deletes audit rows, and the
   // table triggers reject UPDATE/DELETE anyway.
-  api.get('/admin/audit-logs', auth, requireRole('ADMIN', 'AUDITOR'), (req, res) => {
+  api.get('/admin/audit-logs', auth, requireRole('ADMIN', 'AUDITOR'), async (req, res) => {
     const { page, size } = pageParams(req.query);
     const from = dateParam(req.query.from, 'from');
     const to = dateParam(req.query.to, 'to');
-    const where = ['1 = 1'];
+    const where = ['TRUE'];
     const args = [];
-    if (from) { where.push('occurred_at >= ?'); args.push(from); }
-    if (to) { where.push('occurred_at <= ?'); args.push(to); }
+    if (from) { args.push(from); where.push(`occurred_at >= $${args.length}`); }
+    if (to) { args.push(to); where.push(`occurred_at <= $${args.length}`); }
     if (req.query.transactionId) { // the full ID or its first characters (wireframe W14)
       const prefix = String(req.query.transactionId).toLowerCase();
-      where.push('substr(transaction_id, 1, ?) = ?');
       args.push(prefix.length, prefix);
+      where.push(`substr(transaction_id::text, 1, $${args.length - 1}) = $${args.length}`);
     }
-    for (const [key, column] of [['eventType', 'event_type'], ['accountId', 'account_id']]) {
-      if (req.query[key]) { where.push(`${column} = ?`); args.push(String(req.query[key])); }
+    for (const [k, column] of [['eventType', 'event_type'], ['accountId', 'account_id::text']]) {
+      if (req.query[k]) { args.push(String(req.query[k])); where.push(`${column} = $${args.length}`); }
     }
     const sqlWhere = where.join(' AND ');
-    const { total } = db.prepare(`SELECT COUNT(*) AS total FROM audit_logs WHERE ${sqlWhere}`).get(...args);
-    const rows = db.prepare(`SELECT * FROM audit_logs WHERE ${sqlWhere}
-      ORDER BY occurred_at DESC, log_id DESC LIMIT ? OFFSET ?`).all(...args, size, page * size);
+    const { total } = await one(`SELECT COUNT(*) AS total FROM audit.audit_logs WHERE ${sqlWhere}`, args);
+    const items = await rows(`SELECT * FROM audit.audit_logs WHERE ${sqlWhere}
+      ORDER BY occurred_at DESC, log_id DESC LIMIT $${args.length + 1} OFFSET $${args.length + 2}`,
+    [...args, size, page * size]);
     res.json({
-      items: rows.map((r) => ({
+      items: items.map((r) => ({
         logId: r.log_id,
         eventId: r.event_id,
         occurredAt: r.occurred_at,
@@ -592,19 +684,19 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
     updatedBy: p.updated_by, updatedAt: p.updated_at,
   });
 
-  api.get('/admin/parameters', auth, requireRole('ADMIN'), (req, res) => {
-    res.json(db.prepare('SELECT * FROM system_parameters ORDER BY param_key').all().map(paramView));
+  api.get('/admin/parameters', auth, requireRole('ADMIN'), async (req, res) => {
+    res.json((await rows('SELECT * FROM config.system_parameters ORDER BY param_key')).map(paramView));
   });
 
-  api.get('/admin/parameters/:key', auth, requireRole('ADMIN'), (req, res) => {
-    const p = db.prepare('SELECT * FROM system_parameters WHERE param_key = ?').get(req.params.key);
+  api.get('/admin/parameters/:key', auth, requireRole('ADMIN'), async (req, res) => {
+    const p = await one('SELECT * FROM config.system_parameters WHERE param_key = $1', [req.params.key]);
     if (!p) throw new ApiError(404, 'ERR_PARAMETER_NOT_FOUND', 'Parameter not found.');
     res.json(paramView(p));
   });
 
-  api.put('/admin/parameters/:key', auth, requireRole('ADMIN'), (req, res) => {
+  api.put('/admin/parameters/:key', auth, requireRole('ADMIN'), async (req, res) => {
     const rule = PARAM_RULES[req.params.key];
-    const old = db.prepare('SELECT * FROM system_parameters WHERE param_key = ?').get(req.params.key);
+    const old = await one('SELECT * FROM config.system_parameters WHERE param_key = $1', [req.params.key]);
     if (!rule || !old) throw new ApiError(404, 'ERR_PARAMETER_NOT_FOUND', 'Parameter not found.');
     const raw = req.body?.value;
     const value = Number(raw);
@@ -614,13 +706,14 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
       throw new ApiError(400, 'ERR_VALIDATION', `value must be between ${rule.min} and ${rule.max}.`);
     }
     const text = String(raw).trim();
-    db.transaction(() => {
-      db.prepare(`UPDATE system_parameters SET param_value = ?, updated_by = ?, updated_at = ?
-        WHERE param_key = ?`).run(text, req.user.user_id, nowIso(), old.param_key);
-      audit({ req, actor: req.user.user_id, type: 'PARAMETER_CHANGED',
+    const updated = await inTransaction(pool, async (c) => {
+      const p = await one(`UPDATE config.system_parameters SET param_value = $1, updated_by = $2, updated_at = now()
+        WHERE param_key = $3 RETURNING *`, [text, req.user.user_id, old.param_key], c);
+      await audit(c, { req, actor: req.user.user_id, type: 'PARAMETER_CHANGED',
         details: `${old.param_key}: ${old.param_value} -> ${text}` });
-    })();
-    res.json(paramView(db.prepare('SELECT * FROM system_parameters WHERE param_key = ?').get(old.param_key)));
+      return p;
+    });
+    res.json(paramView(updated));
   });
 
   api.use(() => {
@@ -632,18 +725,29 @@ function createApp({ dbFile = process.env.DB_FILE || ':memory:', jwtSecret = pro
   // Every error uses the contract body: { error: { code, message, requestId } }
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
-    let e = err;
-    if (err.type === 'entity.parse.failed') e = new ApiError(400, 'ERR_VALIDATION', 'Malformed JSON body.');
-    else if (err.code === 'SQLITE_BUSY') {
-      e = new ApiError(503, 'ERR_SERVICE_UNAVAILABLE', 'The system is busy. Please try again.');
-    } else if (!(err instanceof ApiError)) {
+    let e = err.type === 'entity.parse.failed' ? new ApiError(400, 'ERR_VALIDATION', 'Malformed JSON body.') : toApiError(err);
+    if (!(e instanceof ApiError)) {
       console.error(err);
       e = new ApiError(500, 'ERR_INTERNAL', 'Something went wrong. Please try again.');
     }
     res.status(e.status).json({ error: { code: e.code, message: e.message, requestId: req.requestId } });
   });
 
-  return { app, db };
+  return { app, pool };
+}
+
+// PostgreSQL errors that have a meaning in the contract.
+function toApiError(err) {
+  if (err instanceof ApiError) return err;
+  if (err.code === '55P03' || err.code === '40P01') { // lock wait over 3 s, deadlock: rolled back
+    return new ApiError(503, 'ERR_SERVICE_UNAVAILABLE', 'The system is busy. Please try again.');
+  }
+  if (err.code === '23505') { // a UNIQUE constraint caught two requests at the same moment
+    if (err.constraint === 'uq_transactions_request') return new ApiError(409, 'ERR_DUPLICATE_REQUEST', 'This request was already processed.');
+    if (err.constraint === 'uq_users_email') return new ApiError(409, 'ERR_EMAIL_TAKEN', 'An account with this email already exists.');
+    if (err.constraint === 'uq_users_phone') return new ApiError(409, 'ERR_PHONE_TAKEN', 'An account with this phone number already exists.');
+  }
+  return err;
 }
 
 module.exports = { createApp, ApiError };

@@ -1,114 +1,39 @@
 'use strict';
 
-// SQLite version of the Milestone 3 schema (docs/database/sql/schema.sql).
-// Same table and column names, but SQLite has no schemas, so there are no
-// prefixes (auth.users -> users). SQLite has no DECIMAL either: money columns
-// (balance, overdraft_limit, amount) hold integer cents.
+// Database setup for the PostgreSQL version of the prototype.
+//
+// The tables come from the team's Milestone 3 schema, docs/database/sql/schema.sql,
+// run as it is. Only its last part, the database roles and grants,
+// is skipped: on a hosted database the app connects with the one user the host gives.
+// EXTRA_SQL adds what a hosted server needs on top of it.
+//
+// Run once against an empty database: `npm run db:setup` (see README).
 
-const crypto = require('node:crypto');
-const Database = require('better-sqlite3');
+const fs = require('node:fs');
+const path = require('node:path');
 const bcrypt = require('bcryptjs');
+const totp = require('./totp');
 
 const BCRYPT_COST = 12;
-const NOW = "(strftime('%Y-%m-%dT%H:%M:%fZ','now'))";
+const SCHEMA_FILE = path.join(__dirname, '..', '..', 'docs', 'database', 'sql', 'schema.sql');
+const ROLES_MARKER = '-- Database roles and privileges';
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS users (
-  user_id            TEXT PRIMARY KEY,
-  full_name          TEXT NOT NULL CHECK (length(full_name) BETWEEN 1 AND 100),
-  email              TEXT NOT NULL UNIQUE CHECK (length(email) <= 254),
-  phone              TEXT NOT NULL UNIQUE CHECK (length(phone) <= 20),
-  password_hash      TEXT NOT NULL CHECK (length(password_hash) = 60),
-  role               TEXT NOT NULL CHECK (role IN ('CUSTOMER','ADMIN','AUDITOR')),
-  status             TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','LOCKED','FROZEN')),
-  failed_login_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_login_count >= 0),
-  locked_until       TEXT,
-  created_at         TEXT NOT NULL DEFAULT ${NOW}
+const EXTRA_SQL = `
+-- The prototype writes a short reason with admin actions (for example the freeze reason).
+ALTER TABLE audit.audit_logs ADD COLUMN IF NOT EXISTS details VARCHAR(300) NULL;
+
+-- A serverless host keeps nothing in memory between requests, so these live here.
+-- Tokens that were logged out or used up (MFA tokens work once).
+CREATE TABLE IF NOT EXISTS auth.revoked_tokens (
+    token_id    UUID        NOT NULL PRIMARY KEY,
+    expires_at  TIMESTAMPTZ NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS mfa_factors (
-  factor_id   TEXT PRIMARY KEY,
-  user_id     TEXT NOT NULL REFERENCES users(user_id) ON DELETE RESTRICT,
-  method      TEXT NOT NULL CHECK (method IN ('TOTP','SMS')),
-  secret_enc  BLOB,
-  is_verified INTEGER NOT NULL DEFAULT 0 CHECK (is_verified IN (0,1)),
-  created_at  TEXT NOT NULL DEFAULT ${NOW}
+-- Wrong one-time codes per MFA token: the third cancels the login (contract 5.5).
+CREATE TABLE IF NOT EXISTS auth.mfa_attempts (
+    token_id    UUID        NOT NULL PRIMARY KEY,
+    wrong_codes SMALLINT    NOT NULL DEFAULT 0,
+    expires_at  TIMESTAMPTZ NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS accounts (
-  account_id      TEXT PRIMARY KEY,
-  account_number  TEXT NOT NULL UNIQUE
-                  CHECK (length(account_number) = 10 AND account_number NOT GLOB '*[^0-9]*'),
-  user_id         TEXT NOT NULL REFERENCES users(user_id) ON DELETE RESTRICT,
-  account_type    TEXT NOT NULL CHECK (account_type IN ('CURRENT','SAVINGS')),
-  currency        TEXT NOT NULL DEFAULT 'USD' CHECK (length(currency) = 3),
-  balance         INTEGER NOT NULL DEFAULT 0,
-  overdraft_limit INTEGER NOT NULL DEFAULT 0,
-  status          TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','FROZEN','CLOSED')),
-  created_at      TEXT NOT NULL DEFAULT ${NOW},
-  CHECK (balance + overdraft_limit >= 0),
-  CHECK (overdraft_limit BETWEEN 0 AND 50000),
-  CHECK (account_type = 'CURRENT' OR (overdraft_limit = 0 AND balance >= 10000))
-);
-
-CREATE TABLE IF NOT EXISTS transactions (
-  transaction_id    TEXT PRIMARY KEY,
-  source_account_id TEXT REFERENCES accounts(account_id) ON DELETE RESTRICT,
-  target_account_id TEXT REFERENCES accounts(account_id) ON DELETE RESTRICT,
-  amount            INTEGER NOT NULL CHECK (amount > 0),
-  tx_type           TEXT NOT NULL CHECK (tx_type IN
-                    ('DEPOSIT','WITHDRAWAL','TRANSFER_INTERNAL','TRANSFER_EXTERNAL','INTEREST')),
-  status            TEXT NOT NULL CHECK (status IN ('PENDING','COMPLETED','FAILED')),
-  failure_code      TEXT CHECK (failure_code IS NULL OR length(failure_code) <= 40),
-  request_id        TEXT NOT NULL UNIQUE,
-  initiated_by      TEXT NOT NULL REFERENCES users(user_id) ON DELETE RESTRICT,
-  created_at        TEXT NOT NULL DEFAULT ${NOW},
-  CHECK (source_account_id IS NOT NULL OR target_account_id IS NOT NULL),
-  CHECK (source_account_id IS NULL OR target_account_id IS NULL
-         OR source_account_id <> target_account_id)
-);
-
--- No foreign keys on purpose (M2 4.3): the trail stays independent of the
--- tables it describes.
-CREATE TABLE IF NOT EXISTS audit_logs (
-  log_id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  event_id       TEXT NOT NULL UNIQUE,
-  occurred_at    TEXT NOT NULL,
-  logged_at      TEXT NOT NULL DEFAULT ${NOW},
-  actor_user_id  TEXT,
-  event_type     TEXT NOT NULL,
-  account_id     TEXT,
-  transaction_id TEXT,
-  amount         INTEGER,
-  result         TEXT NOT NULL CHECK (result IN ('SUCCESS','FAILURE')),
-  ip_address     TEXT,
-  details        TEXT
-);
-
-CREATE TABLE IF NOT EXISTS system_parameters (
-  param_key   TEXT PRIMARY KEY CHECK (length(param_key) <= 50),
-  param_value TEXT NOT NULL CHECK (length(param_value) <= 100),
-  description TEXT,
-  updated_by  TEXT REFERENCES users(user_id) ON DELETE RESTRICT,
-  updated_at  TEXT NOT NULL DEFAULT ${NOW}
-);
-
--- Ledger and audit trail are append-only, like the PostgreSQL triggers.
-CREATE TRIGGER IF NOT EXISTS trg_transactions_no_update BEFORE UPDATE ON transactions
-BEGIN SELECT RAISE(ABORT, 'transactions is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS trg_transactions_no_delete BEFORE DELETE ON transactions
-BEGIN SELECT RAISE(ABORT, 'transactions is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update BEFORE UPDATE ON audit_logs
-BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_delete BEFORE DELETE ON audit_logs
-BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
-
-CREATE INDEX IF NOT EXISTS ix_accounts_user_id        ON accounts(user_id);
-CREATE INDEX IF NOT EXISTS ix_transactions_source_time ON transactions(source_account_id, created_at);
-CREATE INDEX IF NOT EXISTS ix_transactions_target_time ON transactions(target_account_id, created_at);
-CREATE INDEX IF NOT EXISTS ix_audit_logs_occurred_at   ON audit_logs(occurred_at);
-CREATE INDEX IF NOT EXISTS ix_audit_logs_transaction   ON audit_logs(transaction_id);
-CREATE INDEX IF NOT EXISTS ix_audit_logs_type_time     ON audit_logs(event_type, occurred_at);
 `;
 
 const PARAMETERS = [
@@ -120,57 +45,78 @@ const PARAMETERS = [
   ['SESSION_IDLE_MINUTES', '15', 'Session idle timeout'],
 ];
 
-// Fake demo data. Passwords are stored as BCrypt hashes.
+// Fake people and fake money. The passwords come from the environment
+// (DEMO_PASSWORD, ADMIN_PASSWORD), because the old ones are public on GitHub.
 const DEMO_USERS = [
   {
-    fullName: 'Sara Ahmed', email: 'sara@demo.bank', phone: '+9647500000001',
-    password: 'Demo@1234', role: 'CUSTOMER',
-    accounts: [['1000000001', 'CURRENT', 120000, 50000], ['1000000002', 'SAVINGS', 300000, 0]],
+    fullName: 'Sara Ahmed', email: 'sara@demo.bank', phone: '+9647500000001', role: 'CUSTOMER',
+    accounts: [['1000000001', 'CURRENT', '1200.00', '500.00'], ['1000000002', 'SAVINGS', '3000.00', '0.00']],
   },
   {
-    fullName: 'Omar Karim', email: 'omar@demo.bank', phone: '+9647500000002',
-    password: 'Demo@1234', role: 'CUSTOMER',
-    accounts: [['1000000003', 'CURRENT', 25000, 50000], ['1000000004', 'SAVINGS', 80000, 0]],
+    fullName: 'Omar Karim', email: 'omar@demo.bank', phone: '+9647500000002', role: 'CUSTOMER',
+    accounts: [['1000000003', 'CURRENT', '250.00', '500.00'], ['1000000004', 'SAVINGS', '800.00', '0.00']],
   },
   {
-    fullName: 'Admin User', email: 'admin@demo.bank', phone: '+9647500000099',
-    password: 'Admin@1234', role: 'ADMIN', accounts: [],
+    fullName: 'Admin User', email: 'admin@demo.bank', phone: '+9647500000099', role: 'ADMIN', accounts: [],
   },
 ];
 
-function seed(db) {
-  const insertUser = db.prepare(`INSERT INTO users (user_id, full_name, email, phone, password_hash, role)
-    VALUES (?, ?, ?, ?, ?, ?)`);
-  const insertFactor = db.prepare(`INSERT INTO mfa_factors (factor_id, user_id, method, is_verified)
-    VALUES (?, ?, 'SMS', 1)`);
-  const insertAccount = db.prepare(`INSERT INTO accounts
-    (account_id, account_number, user_id, account_type, balance, overdraft_limit) VALUES (?, ?, ?, ?, ?, ?)`);
-  const insertParam = db.prepare(`INSERT INTO system_parameters (param_key, param_value, description)
-    VALUES (?, ?, ?)`);
+function schemaSql() {
+  const sql = fs.readFileSync(SCHEMA_FILE, 'utf8');
+  const cut = sql.indexOf(ROLES_MARKER);
+  if (cut < 0) throw new Error(`schema.sql changed: "${ROLES_MARKER}" not found.`);
+  return sql.slice(0, sql.lastIndexOf('\n', cut));
+}
 
-  const hashed = DEMO_USERS.map((u) => ({ ...u, hash: bcrypt.hashSync(u.password, BCRYPT_COST) }));
-  db.transaction(() => {
-    for (const [key, value, description] of PARAMETERS) insertParam.run(key, value, description);
-    for (const u of hashed) {
-      const userId = crypto.randomUUID();
-      insertUser.run(userId, u.fullName, u.email, u.phone, u.hash, u.role);
-      insertFactor.run(crypto.randomUUID(), userId);
+async function createSchema(pool) {
+  await pool.query(schemaSql());
+  await pool.query(EXTRA_SQL);
+}
+
+// Returns the otpauth:// links of the demo users, so their codes can be added to
+// an authenticator app. Print them once in a terminal; never save them in the repo.
+async function seed(pool, { demoPassword, adminPassword, key } = {}) {
+  if (!demoPassword || !adminPassword) throw new Error('DEMO_PASSWORD and ADMIN_PASSWORD are required.');
+  const links = [];
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const [k, value, description] of PARAMETERS) {
+      await client.query(`INSERT INTO config.system_parameters (param_key, param_value, description)
+        VALUES ($1, $2, $3) ON CONFLICT (param_key) DO NOTHING`, [k, value, description]);
+    }
+    for (const u of DEMO_USERS) {
+      const hash = await bcrypt.hash(u.role === 'ADMIN' ? adminPassword : demoPassword, BCRYPT_COST);
+      const { rows } = await client.query(`INSERT INTO auth.users (full_name, email, phone, password_hash, role)
+        VALUES ($1, $2, $3, $4, $5) ON CONFLICT (email) DO NOTHING RETURNING user_id`,
+      [u.fullName, u.email, u.phone, hash, u.role]);
+      if (!rows.length) continue; // already seeded
+      const userId = rows[0].user_id;
+      const secret = totp.newSecret();
+      await client.query(`INSERT INTO auth.mfa_factors (user_id, method, secret_enc, is_verified)
+        VALUES ($1, 'TOTP', $2, TRUE)`, [userId, totp.encryptSecret(secret, key)]);
+      links.push({ email: u.email, otpauthUri: totp.otpauthUri(secret, u.email) });
       for (const [number, type, balance, overdraft] of u.accounts) {
-        insertAccount.run(crypto.randomUUID(), number, userId, type, balance, overdraft);
+        await client.query(`INSERT INTO account.accounts
+          (account_number, user_id, account_type, balance, overdraft_limit) VALUES ($1, $2, $3, $4, $5)`,
+        [number, userId, type, balance, overdraft]);
       }
     }
-  })();
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  return links;
 }
 
-function openDb(file = ':memory:') {
-  const db = new Database(file);
-  db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 3000'); // like lock_timeout 3s in PostgreSQL
-  if (file !== ':memory:') db.pragma('journal_mode = WAL');
-  db.exec(SCHEMA);
-  const { n } = db.prepare('SELECT COUNT(*) AS n FROM users').get();
-  if (n === 0) seed(db);
-  return db;
+// Tests only: wipe every table by dropping the schemas, then build them again.
+async function resetForTests(pool, opts) {
+  await pool.query(`DROP SCHEMA IF EXISTS auth, account, ledger, audit, outbox, config CASCADE`);
+  await createSchema(pool);
+  return seed(pool, opts);
 }
 
-module.exports = { openDb, BCRYPT_COST };
+module.exports = { createSchema, seed, resetForTests, BCRYPT_COST, DEMO_USERS };
