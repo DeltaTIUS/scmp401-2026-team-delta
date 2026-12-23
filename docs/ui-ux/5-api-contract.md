@@ -15,7 +15,7 @@ This section is the contract between the web front end and the back end. Both si
 | Roles | `CUSTOMER` sees only their own accounts. `ADMIN` uses `/admin/*`. `AUDITOR` can only read the audit log. A wrong role gets `403 ERR_FORBIDDEN`. |
 | Transport | HTTPS with TLS 1.3 only (M2 section 3.1). The prototype runs on `http://localhost:3000` for the demo. |
 
-**"External" transfer** means a transfer to **another customer's account in our bank**, by its 10-digit account number (CR-1). Transfers to other banks need a payment network (for example SWIFT or a national clearing system) and are **future scope**. The API has no endpoint for them; the UI shows "Another bank (not available yet)" as a disabled option.
+**"External" transfer** means a transfer to **another customer's account in our bank**, by its 10-digit account number (CR-1). Real transfers to other banks need a payment network (for example SWIFT or a national clearing system) and are **future scope**. The app has a **demo** of them: `/transfers` with `toBank` (one of four made-up banks) and `toAccountNumber` (8 to 34 letters and digits). The money leaves the customer's account under the same rules, the bank is kept in the audit row, and no real bank is contacted.
 
 ## 5.2 Summary of all endpoints
 
@@ -27,11 +27,14 @@ This section is the contract between the web front end and the back end. Both si
 | POST | `/auth/mfa/verify` | public (needs `mfaToken`) | One-time code, second factor (SR-1.3); opens the session | 200 | 400, 401, 429 |
 | POST | `/auth/session` | public (needs the session cookie) | Continue the login after a page reload: `{sessionId}` | 200 | 401 |
 | POST | `/auth/logout` | any | End the session, with all its tokens and its cookie | 204 | 401 |
+| GET / PATCH | `/me` | any | Read the own profile, or change the name: `{fullName}` | 200 | 400, 401 |
+| POST | `/me/password` | any | Change the password: `{currentPassword, newPassword, code}`; the third wrong try ends the login | 204 | 400, 401, 429 |
+| GET | `/me/card` | CUSTOMER | The demo card of the Current account; its number and CVC are calculated, not stored | 200 | 401, 403, 404 |
 | GET | `/accounts/me` | CUSTOMER | Own accounts, balances and overdraft (UC-04) | 200 | 401, 403 |
 | POST | `/accounts` | CUSTOMER | Open the Savings account: `{type: "SAVINGS", fromAccountId, amount}`, at least $100.00 moved from the own Current balance (not the overdraft); one per customer | 201 | 400, 401, 403, 404, 409 |
 | POST | `/transfers` | CUSTOMER | Atomic internal or external transfer (CR-1) | 201 | 400, 401, 403, 404, 409, 500, 503 |
 | POST | `/transactions/deposit` | CUSTOMER | Deposit (UC-05, from M2) | 201 | 400, 401, 403, 404, 409, 500, 503 |
-| POST | `/transactions/withdraw` | CUSTOMER | Withdrawal (UC-03, from M2) | 201 | 400, 401, 403, 404, 409, 500, 503 |
+| POST | `/transactions/withdraw` | CUSTOMER | Withdrawal (UC-03, from M2); at most $2,000.00 from one account in 24 hours, else `400 ERR_LIMIT_EXCEEDED` | 201 | 400, 401, 403, 404, 409, 500, 503 |
 | GET | `/transactions/history` | CUSTOMER | Paginated history with filters | 200 | 400, 401, 403, 404 |
 | GET | `/admin/users?query` | ADMIN | Search customers | 200 | 401, 403 |
 | PATCH | `/admin/users/{userId}/status` | ADMIN | Freeze or unfreeze a customer (CR-3) | 200 | 400, 401, 403, 404, 409 |

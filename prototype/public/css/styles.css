@@ -426,6 +426,23 @@ textarea.input { min-height: 96px; resize: vertical; }
 .modal-actions { display: flex; gap: 12px; }
 .modal-actions .btn { flex: 1; }
 
+/* Copy buttons, My card and Settings */
+.copy-button { border: 0; background: transparent; color: inherit; width: 32px; height: 32px; border-radius: 10px; display: inline-grid; place-items: center; cursor: pointer; vertical-align: middle; margin: -6px 0 -6px 4px; }
+.copy-button:hover { background: var(--mist); color: var(--mist-text); }
+.account-card .copy-button:hover { background: rgba(255, 255, 255, .2); color: #fff; }
+.account-card :focus-visible { outline-color: #fff; }
+.card-page, .settings-page { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: var(--gap); align-items: start; max-width: 920px; }
+.settings-page .facts { margin: 16px 0; }
+.bank-card { aspect-ratio: 1.586; max-width: 430px; width: 100%; }
+.bank-card-number { font-size: clamp(1.05rem, 5vw, 1.4rem); font-weight: 600; letter-spacing: .08em; font-variant-numeric: tabular-nums; white-space: nowrap; margin: auto 0 0; }
+.bank-card .card-facts { gap: 20px; }
+.bank-card .grow { flex: 1; min-width: 0; }
+.bank-card .grow dd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-cvc { min-width: 2.4em; }
+.receive { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.receive .qr { border-radius: 14px; margin: 6px 0 14px; }
+.receive-number { font-size: 1.2rem; font-weight: 700; letter-spacing: .1em; font-variant-numeric: tabular-nums; }
+
 @media print {
   .side, .topbar, .tabbar, .no-print, .banner, .skip-link { display: none !important; }
   .page { padding: 0; }

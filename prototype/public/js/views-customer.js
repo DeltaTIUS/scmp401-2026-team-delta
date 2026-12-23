@@ -4,13 +4,18 @@
 import { api, session } from './api.js';
 import {
   h, field, money, bigMoney, dateTime, dayStart, dayEnd, formatAccountNumber, shortId, TYPE_LABELS, FAILURE_TEXT,
-  showBanner, showError, clearBanners, openModal, statusBadge,
+  showBanner, showError, clearBanners, openModal, statusBadge, copyButton,
 } from './ui.js';
 import { icon, TYPE_ICONS, cardFacets } from './icons.js';
 import { balanceChart, insightBars } from './charts.js';
+import { usePayLink } from './pay-link.js';
 import { balanceSeries, monthSummary, cents } from './insights.js';
 
 const SAVINGS_MIN = 100; // B_min, SR-2.3
+const DAILY_WITHDRAWAL = 2000; // the server checks it (server/rules.js)
+// Demo names only: no real bank is contacted. Same list as server/rules.js.
+const OTHER_BANKS = ['Alpha Demo Bank', 'Beta Demo Bank', 'Gamma Demo Bank', 'Epsilon Demo Bank'];
+const withBank = (number, bank) => (bank ? `${bank}, ${formatAccountNumber(number)}` : formatAccountNumber(number));
 let lastReceipt = null;  // shown on #/receipt after a money movement
 
 const typeName = (a) => (a.type === 'CURRENT' ? 'Current' : 'Savings');
@@ -79,7 +84,8 @@ function accountCard(a) {
         : a.type === 'CURRENT' ? h('span', { class: 'card-chip', 'aria-hidden': 'true' }) : icon('savings', 24)),
     h('p', { class: 'balance', dataset: { balance: String(a.balance) } },
       h('span', { class: 'balance-value' }, bigMoney(a.balance)), overdrawn ? h('span', { class: 'tag' }, 'In overdraft') : null),
-    h('p', { class: 'account-number' }, h('span', { class: 'sr-only' }, 'Account number '), formatAccountNumber(a.accountNumber)),
+    h('p', { class: 'account-number' }, h('span', { class: 'sr-only' }, 'Account number '), formatAccountNumber(a.accountNumber),
+      copyButton(a.accountNumber, `Copy ${typeName(a)} account number`)),
     h('dl', { class: 'card-facts' }, rows.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))));
 }
 
@@ -97,16 +103,24 @@ function otherSide(t) {
   if (t.type === 'DEPOSIT') return `To ${formatAccountNumber(t.to)}`;
   if (t.type === 'WITHDRAWAL') return `From ${formatAccountNumber(t.from)}`;
   if (t.direction === 'IN') return t.from ? `From ${formatAccountNumber(t.from)}` : `To ${formatAccountNumber(t.to)}`;
-  return t.to ? `To ${formatAccountNumber(t.to)}` : '';
+  return t.to ? `To ${withBank(t.to, t.toBank)}` : '';
 }
+
+function titleOf(t) {
+  if (t.type !== 'TRANSFER_EXTERNAL') return TYPE_LABELS[t.type] || t.type;
+  if (t.toBank) return 'Transfer (another bank)';
+  return t.direction === 'IN' ? 'Transfer received' : 'Transfer (other customer)';
+}
+// The other person's account number, so it can be copied for the next transfer.
+const otherNumber = (t) => (t.type === 'TRANSFER_EXTERNAL' ? (t.direction === 'IN' ? t.from : t.to) : null);
 
 function transactionList(items, { showId = false } = {}) {
   if (!items.length) return h('p', { class: 'muted empty' }, showId ? 'No transactions match.' : 'No transactions yet. Make a deposit to get started.');
   return h('ul', { class: 'tx-list' }, items.map((t) => h('li', { class: 'tx' },
     h('span', { class: `tx-icon tx-icon-${toneOf(t) || 'own'}` }, icon(TYPE_ICONS[t.type])),
     h('div', { class: 'tx-main' },
-      h('span', { class: 'tx-title' }, t.type === 'TRANSFER_EXTERNAL' && t.direction === 'IN' ? 'Transfer received' : TYPE_LABELS[t.type] || t.type),
-      h('span', { class: 'muted small tx-sub' }, otherSide(t)),
+      h('span', { class: 'tx-title' }, titleOf(t)),
+      h('span', { class: 'muted small tx-sub' }, otherSide(t), otherNumber(t) ? copyButton(otherNumber(t), 'Copy this account number') : null),
       showId ? h('span', { class: 'muted small tx-id' }, 'ID ', h('code', { title: t.transactionId }, shortId(t.transactionId))) : null),
     h('div', { class: 'tx-side' },
       h('span', { class: `tx-amount ${toneOf(t)}` }, signOf(t), money(t.amount)),
@@ -193,7 +207,7 @@ export function dashboardView({ registerTimer }) {
       h('p', { class: 'muted small quick-hint' }, 'Move money in, out or between accounts.'),
       h('nav', { class: 'quick-row', 'aria-labelledby': 'quick-title' },
         action('#/transfer', 'transfer', 'Transfer'), action('#/deposit', 'deposit', 'Deposit'),
-        action('#/withdraw', 'withdraw', 'Withdraw'), action('#/history', 'list', 'History', true))),
+        action('#/withdraw', 'withdraw', 'Withdraw'), action('#/card', 'card', 'My card', true))),
     h('section', { class: 'card dash-chart', 'aria-labelledby': 'chart-title' },
       h('h2', { id: 'chart-title' }, 'Balance, last 30 days'), chartSlot),
     h('section', { class: 'card dash-month', 'aria-labelledby': 'insight-title' },
@@ -250,6 +264,7 @@ function cashView({ go }, kind) {
     } },
     field({ label: deposit ? 'Deposit into' : 'Withdraw from', input: select, lead: deposit ? 'deposit' : 'withdraw' }), amountField,
     quickAmounts(amount, [20, 50, 100, 200]), preview,
+    deposit ? null : h('p', { class: 'muted small' }, `Cash limit: ${money(DAILY_WITHDRAWAL)} from one account in 24 hours. A Current account can go down to -$500.00 (overdraft). Savings must keep ${money(SAVINGS_MIN)}.`),
     h('div', { class: 'form-actions' }, submit, h('a', { class: 'btn btn-secondary btn-block', href: '#/dashboard' }, 'Cancel'))));
   }).catch(ignoreExpired);
 
@@ -335,7 +350,7 @@ export function openSavingsView({ go }) {
 
 // ---------- Transfer ----------
 export function transferView({ go }) {
-  const wrapper = h('div', { class: 'stack-lg narrow-md' }, pageHeader('Transfer money', 'Move money between your accounts or to another Delta Bank customer.', 'transfer'));
+  const wrapper = h('div', { class: 'stack-lg narrow-md' }, pageHeader('Transfer money', 'Move money between your accounts, to another customer or to another bank.', 'transfer'));
   const formSlot = h('div', {}, h('p', { class: 'muted' }, 'Loading accounts…'));
   wrapper.append(formSlot);
 
@@ -353,12 +368,20 @@ export function transferView({ go }) {
     const note = h('input', { type: 'text', maxlength: '140', class: 'input', autocomplete: 'off' });
 
     const toOwn = h('input', { type: 'radio', name: 'to-kind', id: 'to-own', value: 'own', checked: accounts.length > 1 });
-    const toOther = h('input', { type: 'radio', name: 'to-kind', id: 'to-other', value: 'other', checked: accounts.length < 2 });
+    const paid = usePayLink(); // account number from a scanned payment code
+    const toOther = h('input', { type: 'radio', name: 'to-kind', id: 'to-other', value: 'other', checked: accounts.length < 2 || Boolean(paid) });
+    const toBank = h('input', { type: 'radio', name: 'to-kind', id: 'to-bank', value: 'bank' });
+    const bank = h('select', { class: 'input' }, OTHER_BANKS.map((b) => h('option', { value: b }, b)));
+    const bankNumber = h('input', { type: 'text', maxlength: '42', class: 'input', placeholder: 'Account number or IBAN', autocomplete: 'off' });
+    const cleanNumber = () => bankNumber.value.replace(/\s/g, '').toUpperCase();
+    if (paid) { external.value = paid; toOwn.checked = false; }
     if (accounts.length < 2) toOwn.disabled = true;
 
     const fromField = field({ label: 'From account', input: from, lead: 'withdraw' });
     const ownField = field({ label: 'To my account', input: ownTarget, lead: 'deposit' });
     const externalField = field({ label: 'Recipient account number', input: external, lead: 'user', hint: 'The 10-digit number of another Delta Bank customer.' });
+    const bankField = field({ label: 'Bank', input: bank, lead: 'bank' });
+    const bankNumberField = field({ label: 'Account number at that bank', input: bankNumber, lead: 'user', hint: 'Demo: the money leaves your account, but no real bank receives it.' });
     const amountField = field({ label: 'Amount (USD)', input: amount, lead: '$', hint: 'Up to 2 decimals.' });
     const noteField = field({ label: 'Reference (optional)', input: note, hint: 'Shown on the receipt, for example Rent for December.' });
     const availability = h('p', { class: 'availability', 'aria-live': 'polite' });
@@ -370,12 +393,14 @@ export function transferView({ go }) {
       ownTarget.replaceChildren(...accounts.filter((a) => a.accountId !== src.accountId).map(option));
       const own = toOwn.checked;
       ownField.hidden = !own;
-      externalField.hidden = own;
+      externalField.hidden = !toOther.checked;
+      bankField.hidden = !toBank.checked;
+      bankNumberField.hidden = !toBank.checked;
       availability.textContent = src.type === 'CURRENT'
         ? `Available: ${money(src.available)} (balance ${money(src.balance)} + overdraft ${money(src.overdraftLimit)})`
         : `Available: ${money(Math.max(0, src.available))} (Savings must keep ${money(SAVINGS_MIN)})`;
     }
-    [from, toOwn, toOther].forEach((el) => el.addEventListener('change', refresh));
+    [from, toOwn, toOther, toBank].forEach((el) => el.addEventListener('change', refresh));
     refresh();
     // Shows what the source account will hold after the transfer, as the amount is typed.
     function showAfter() {
@@ -398,22 +423,24 @@ export function transferView({ go }) {
       const errors = {
         amount: value ? '' : AMOUNT_ERROR,
         external: toOther.checked && !/^\d{10}$/.test(external.value.trim()) ? 'Enter the 10-digit account number.' : '',
+        bank: toBank.checked && !/^[A-Z0-9]{8,34}$/.test(cleanNumber()) ? 'Enter 8 to 34 letters and digits.' : '',
       };
       if (!errors.external && toOther.checked && accounts.some((a) => a.accountNumber === external.value.trim())) {
         errors.external = src.accountNumber === external.value.trim() ? 'You cannot transfer to the same account.' : '';
       }
       amountField.setError(errors.amount);
       externalField.setError(errors.external);
-      if (errors.amount || errors.external) {
+      bankNumberField.setError(errors.bank);
+      if (errors.amount || errors.external || errors.bank) {
         showBanner('error', 'Please fix the highlighted fields.', errors.amount ? 'ERR_INVALID_AMOUNT' : 'ERR_VALIDATION');
-        (errors.amount ? amount : external).focus();
+        (errors.amount ? amount : errors.bank ? bankNumber : external).focus();
         return;
       }
 
       const a = Number(value);
       const target = toOwn.checked
         ? accounts.find((x) => x.accountId === ownTarget.value)
-        : { accountNumber: external.value.trim() };
+        : toBank.checked ? { accountNumber: cleanNumber(), bank: bank.value } : { accountNumber: external.value.trim() };
       const newBalance = (cents(src.balance) - cents(value)) / 100;
 
       // Client-side check of the overdraft rule. The server checks again inside the transaction.
@@ -425,7 +452,7 @@ export function transferView({ go }) {
       }
 
       const overdraft = src.type === 'CURRENT' && newBalance < 0;
-      const to = target.type ? accountLabel(target) : `Customer account ${formatAccountNumber(target.accountNumber)}`;
+      const to = target.bank ? withBank(target.accountNumber, target.bank) : target.type ? accountLabel(target) : `Customer account ${formatAccountNumber(target.accountNumber)}`;
       const reference = note.value.trim() || undefined;
       await confirmMovement({
         go,
@@ -435,10 +462,10 @@ export function transferView({ go }) {
         rows: [['From', accountLabel(src)], ['To', to], ['Amount', h('strong', {}, money(a))],
           ['Balance after', h('span', { class: newBalance < 0 ? 'negative' : '' }, money(newBalance))]],
         confirmLabel: overdraft ? 'Use overdraft and send' : `Send ${money(a)}`,
-        details: ['transfer', src.accountId, target.accountNumber, cents(value), reference],
+        details: ['transfer', src.accountId, target.bank, target.accountNumber, cents(value), reference],
         send: (key) => api.transfer({
           fromAccountId: src.accountId,
-          ...(toOwn.checked ? { toAccountId: target.accountId } : { toAccountNumber: target.accountNumber }),
+          ...(toOwn.checked ? { toAccountId: target.accountId } : { toAccountNumber: target.accountNumber, toBank: target.bank }),
           amount: value,
           description: reference,
         }, key),
@@ -452,11 +479,10 @@ export function transferView({ go }) {
         h('div', { class: 'seg' },
           toOwn, h('label', { for: 'to-own' }, 'My other account'),
           toOther, h('label', { for: 'to-other' }, 'Another customer'),
-          // Inter-bank transfers need a payment network: future scope (CR-1).
-          h('input', { type: 'radio', name: 'to-kind', id: 'to-bank', value: 'bank', disabled: true }),
-          h('label', { for: 'to-bank' }, 'Another bank', h('small', {}, 'Not available yet')))),
+          // Demo only: a real transfer to another bank needs a payment network.
+          toBank, h('label', { for: 'to-bank' }, 'Another bank', h('small', {}, 'Demo')))),
       h('div', { class: 'col-12' }, fromField, availability),
-      h('div', { class: 'col-12' }, ownField, externalField),
+      h('div', { class: 'col-12 stack' }, ownField, externalField, bankField, bankNumberField),
       h('div', { class: 'col-6' }, amountField, quickAmounts(amount, [20, 50, 100])),
       h('div', { class: 'col-6' }, noteField),
       h('div', { class: 'col-12' }, after),
@@ -498,7 +524,7 @@ export function receiptView({ go }) {
     ['Date and time', dateTime(r.createdAt)],
     ['Type', TYPE_LABELS[r.type]],
     ...(r.from ? [['From', formatAccountNumber(r.from)]] : []),
-    ...(r.to ? [['To', formatAccountNumber(r.to)]] : []),
+    ...(r.to ? [['To', h('span', { class: 'with-copy' }, withBank(r.to, r.toBank), copyButton(r.to, 'Copy this account number'))]] : []),
     ['Amount', h('strong', {}, money(r.amount))],
     ...(r.description ? [['Reference', r.description]] : []),
     ['Status', statusBadge(r.status)],

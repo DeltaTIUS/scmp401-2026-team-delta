@@ -6,7 +6,7 @@ import { icon, svg } from './icons.js';
 import { qrImage } from './qr.js';
 
 
-const PASSWORD_RULES = [
+export const PASSWORD_RULES = [
   [/.{8,}/, 'At least 8 characters'],
   [/[A-Z]/, 'An upper-case letter'],
   [/[a-z]/, 'A lower-case letter'],
