@@ -143,7 +143,17 @@ test.describe('money routes on PostgreSQL', { skip }, () => {
     if (server) await new Promise((r) => server.close(r));
     if (pool) await pool.end();
     if (admin) {
-      await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+      // Wait for the pool's connections to finish closing instead of cutting
+      // them off (WITH (FORCE) made a closing connection throw on Node 26).
+      for (let i = 0; ; i += 1) {
+        try {
+          await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+          break;
+        } catch (err) {
+          if (err.code !== '55006' || i >= 50) throw err; // 55006: database still in use
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
       await admin.end();
     }
   });
