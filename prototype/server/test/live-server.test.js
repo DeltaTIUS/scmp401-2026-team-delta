@@ -25,13 +25,14 @@ async function start(options) {
   await new Promise((r) => server.once('listening', r));
   servers.push(server);
   const base = `http://127.0.0.1:${server.address().port}/api/v1`;
-  return async (method, path, { token, body, key = crypto.randomUUID() } = {}) => {
+  return async (method, path, { token, body, cookie, key = crypto.randomUUID() } = {}) => {
     const res = await fetch(base + path, {
       method,
       headers: {
         'Content-Type': 'application/json',
         'Idempotency-Key': key,
         ...(token && { Authorization: `Bearer ${token}` }),
+        ...(cookie && { Cookie: cookie }),
       },
       body: body && JSON.stringify(body),
     });
@@ -153,6 +154,34 @@ test('API replies are never kept by the browser, so an old token cannot come bac
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('cache-control'), 'no-store');
   assert.equal(res.headers.get('etag'), null);
+});
+
+test('a page reload keeps the login, a logout ends it everywhere', async () => {
+  const step1 = await live('POST', '/auth/login', { body: { email: 'omar@demo.bank', password: 'Demo@1234' } });
+  const step2 = await live('POST', '/auth/mfa/verify', {
+    body: { mfaToken: step1.body.mfaToken, code: totp.currentCode(seededSecret('omar@demo.bank')) },
+  });
+  assert.equal(step2.status, 200);
+  const { sessionId, accessToken } = step2.body;
+  const setCookie = step2.headers.get('set-cookie');
+  assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /SameSite=Strict/i);
+  const cookie = setCookie.split(';')[0];
+
+  const reloaded = await other('POST', '/auth/session', { body: { sessionId }, cookie });
+  assert.equal(reloaded.status, 200);
+  assert.equal(reloaded.body.user.fullName, step2.body.user.fullName);
+  assert.equal((await live('GET', '/accounts/me', { token: reloaded.body.accessToken })).status, 200);
+
+  // The id alone, another login's id, or the cookie used as an access token: all refused.
+  assert.equal((await live('POST', '/auth/session', { body: { sessionId } })).status, 401);
+  assert.equal((await live('POST', '/auth/session', { body: { sessionId: crypto.randomUUID() }, cookie })).status, 401);
+  assert.equal((await live('GET', '/accounts/me', { token: cookie.split('=')[1] })).status, 401);
+
+  // Logging out with the newest token also ends the older token and the cookie.
+  assert.equal((await live('POST', '/auth/logout', { token: reloaded.body.accessToken })).status, 204);
+  assert.equal((await other('GET', '/accounts/me', { token: accessToken })).status, 401);
+  assert.equal((await other('POST', '/auth/session', { body: { sessionId }, cookie })).status, 401);
 });
 
 test('five transfers at once cannot overdraw: row locks let only the ones that fit through', async () => {

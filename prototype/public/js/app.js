@@ -1,7 +1,7 @@
 // Router, page layout and the 15-minute idle timeout.
 // Routes follow the information architecture: Public -> Pre-MFA -> Customer / Admin.
 
-import { api, session, onSessionExpired } from './api.js';
+import { api, session, onSessionExpired, restoreSession } from './api.js';
 import { h, clearBanners, showBanner } from './ui.js';
 import { icon, deltaMark, cardFacets } from './icons.js';
 import { loginView, mfaView, registerView } from './views-auth.js';
@@ -184,4 +184,4 @@ if (new URLSearchParams(location.search).has('grid')) document.body.classList.ad
 
 window.addEventListener('hashchange', render);
 window.addEventListener('popstate', render);
-render();
+restoreSession().finally(render); // after a reload, continue on the same page
