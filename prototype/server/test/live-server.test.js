@@ -358,6 +358,42 @@ test('strange input is refused politely, and every answer has the browser protec
   assert.deepEqual(Object.fromEntries(onVercel.map((x) => [x.key, x.value])), headers);
 });
 
+test('setup left unfinished: login shows the same QR code again, and 3 wrong codes end the step', async () => {
+  const user = { email: 'left@test.bank', password: 'Strong@123' };
+  const reg = await live('POST', '/auth/register', { body: { fullName: 'Left Early', phone: '+9647500000898', ...user } });
+  const secret = secretOf(reg.body.mfaSetup.otpauthUri);
+  assert.equal((await live('POST', '/auth/login', { body: { ...user, password: 'Wrong@123' } })).body.mfaSetup, undefined);
+  const first = (await live('POST', '/auth/login', { body: user })).body;
+  assert.equal(first.mfaSetup.otpauthUri, reg.body.mfaSetup.otpauthUri);
+  const verify = (path, mfaToken, code) => live('POST', path, { body: { mfaToken, code } });
+  assert.equal((await verify('/auth/mfa/verify', first.mfaToken, totp.currentCode(secret))).status, 401); // the setup step cannot be skipped
+  const codes = [];
+  for (let i = 0; i < 3; i += 1) codes.push((await verify('/auth/mfa/enroll/verify', first.mfaToken, wrongCode(secret))).body.error.code);
+  assert.deepEqual(codes, ['ERR_INVALID_MFA', 'ERR_INVALID_MFA', 'ERR_SESSION_EXPIRED']);
+  assert.equal((await verify('/auth/mfa/enroll/verify', first.mfaToken, totp.currentCode(secret))).status, 401);
+  const again = (await live('POST', '/auth/login', { body: user })).body;
+  assert.equal((await verify('/auth/mfa/enroll/verify', again.mfaToken, totp.currentCode(secret))).status, 200);
+  assert.equal((await live('POST', '/auth/login', { body: user })).body.mfaSetup, undefined); // finished: the secret is never shown again
+});
+
+test('account lookup shows a short name only, and onlyRefusal saves a refusal but never moves money', async () => {
+  const c = await newCustomer(16);
+  const find = (number, token = c.token) => live('GET', `/accounts/lookup/${number}`, { token });
+  assert.deepEqual((await find('1000000001')).body, { name: 'Sara A.' });
+  assert.equal((await find('0000000000')).status, 404);
+  assert.equal((await find('abc')).status, 404);
+  assert.equal((await live('GET', '/accounts/lookup/1000000001')).status, 401);
+  const send = (path, body) => live('POST', path, { token: c.token, body: { ...body, onlyRefusal: true } });
+  const from = { fromAccountId: c.account.accountId, toAccountNumber: '1000000001' };
+  assert.equal((await send('/transfers', { ...from, amount: 9000 })).body.error.code, 'ERR_INSUFFICIENT_FUNDS');
+  assert.equal((await send('/transfers', { ...from, amount: 10 })).body.error.code, 'ERR_BALANCE_CHANGED');
+  assert.equal((await send('/transactions/withdraw', { accountId: c.account.accountId, amount: 10 })).body.error.code, 'ERR_BALANCE_CHANGED');
+  assert.equal((await send('/transactions/withdraw', { accountId: c.account.accountId, amount: 2500 })).body.error.code, 'ERR_LIMIT_EXCEEDED');
+  assert.equal(await c.balance(), 5000);
+  const { items } = (await live('GET', '/transactions/history', { token: c.token })).body;
+  assert.deepEqual(items.filter((t) => t.status === 'FAILED').map((t) => t.failureCode).sort(), ['ERR_INSUFFICIENT_FUNDS', 'ERR_LIMIT_EXCEEDED']);
+});
+
 test('the demo users have about 30 days of history for the chart', async () => {
   const token = await login('sara@demo.bank', 'Demo@1234');
   const history = (await live('GET', '/transactions/history?size=100', { token })).body;

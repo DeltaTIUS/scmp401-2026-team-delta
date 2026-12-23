@@ -11,6 +11,7 @@ This section is the contract between the web front end and the back end. Both si
 | Authentication | `Authorization: Bearer <accessToken>` on every endpoint except register, login, the two MFA verify calls and `/auth/session`. The token is an RS256 JWT that lives 15 minutes and is re-issued while the session is active (M2 section 4.1). |
 | Token storage | The front end keeps the token **in memory only** (a JavaScript variable), never in `localStorage`, `sessionStorage` or a readable cookie. A script injected by XSS therefore finds no token in storage. After a page reload, `POST /auth/session` gives a new token. It needs an `HttpOnly`, `SameSite=Strict` cookie that page scripts cannot read, valid for 15 minutes after the last request. |
 | Idempotency | Money-moving POSTs (`/transfers`, `/transactions/deposit`, `/transactions/withdraw`) need an **`Idempotency-Key`** header: a UUID the client makes once per money movement. The server stores it as `ledger.transactions.request_id` (UNIQUE). A repeat gets `409 ERR_DUPLICATE_REQUEST` and moves no money. |
+| Refusals | With `onlyRefusal: true`, `/transfers` and `/transactions/withdraw` save the refusal of an amount that is too high and never move money (`409 ERR_BALANCE_CHANGED` if it is possible now). |
 | Errors | Every error has the same body (section 5.4). The message is safe to show to the user and never contains a stack trace or SQL. |
 | Roles | `CUSTOMER` sees only their own accounts. `ADMIN` uses `/admin/*`. `AUDITOR` can only read the audit log. A wrong role gets `403 ERR_FORBIDDEN`. |
 | Transport | HTTPS with TLS 1.3 only (M2 section 3.1). The prototype runs on `http://localhost:3000` for the demo. |
@@ -22,14 +23,15 @@ This section is the contract between the web front end and the back end. Both si
 | Method | Path | Role | Purpose | Success | Errors |
 |---|---|---|---|---|---|
 | POST | `/auth/register` | public | Register a customer, start MFA enrollment (CR-2) | 201 | 400, 409, 429 |
-| POST | `/auth/mfa/enroll/verify` | public | Confirm the first code, finish registration | 200 | 400, 401 |
-| POST | `/auth/login` | public | Email and password, first factor (SR-1.1, SR-1.2) | 200 | 400, 401, 403, 429 |
+| POST | `/auth/mfa/enroll/verify` | public | Confirm the first code, finish registration; 3 wrong codes end the step | 200 | 400, 401 |
+| POST | `/auth/login` | public | Email and password, first factor (SR-1.1, SR-1.2). If the authenticator setup was not finished, the answer has `mfaSetup` again and the next step is `/auth/mfa/enroll/verify` | 200 | 400, 401, 403, 429 |
 | POST | `/auth/mfa/verify` | public (needs `mfaToken`) | One-time code, second factor (SR-1.3); opens the session. Each code works once, then `401 ERR_CODE_USED` | 200 | 400, 401, 429 |
 | POST | `/auth/session` | public (needs the session cookie) | Continue the login after a page reload: `{sessionId}` | 200 | 401 |
 | POST | `/auth/logout` | any | End the session, with all its tokens and its cookie | 204 | 401 |
 | GET / PATCH | `/me` | any | Read the own profile, or change the name: `{fullName}` | 200 | 400, 401 |
 | POST | `/me/password` | any | Change the password: `{currentPassword, newPassword, code}`; the third wrong try ends the login, and a change logs out every other device | 204 | 400, 401, 429 |
 | GET | `/me/card` | CUSTOMER | The demo card of the Current account; its number and CVC are calculated, not stored | 200 | 401, 403, 404 |
+| GET | `/accounts/lookup/{number}` | CUSTOMER | Who owns this account number: `{name}`, first name and one letter, shown before a transfer is confirmed | 200 | 401, 403, 404, 429 |
 | GET | `/accounts/me` | CUSTOMER | Own accounts, balances, overdraft and what is left of the cash limit (UC-04) | 200 | 401, 403 |
 | POST | `/accounts` | CUSTOMER | Open the Savings account: `{type: "SAVINGS", fromAccountId, amount}`, at least $100.00 moved from the own Current balance (not the overdraft); one per customer | 201 | 400, 401, 403, 404, 409 |
 | POST | `/transfers` | CUSTOMER | Atomic internal or external transfer (CR-1) | 201 | 400, 401, 403, 404, 409, 500, 503 |
