@@ -220,11 +220,15 @@ function createApp({
 
   const app = express();
   app.disable('x-powered-by');
+  app.disable('etag'); // no "304 not changed" replies: see no-store below
   app.set('trust proxy', process.env.VERCEL ? true : 'loopback');
   app.use(express.json({ limit: '10kb' }));
   app.use((req, res, next) => {
     req.requestId = crypto.randomUUID();
     res.set('X-Request-Id', req.requestId);
+    // Never keep an API reply in the browser. A saved reply also holds an old
+    // X-Access-Token, and using that one again after a logout ends the new session.
+    if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
     next();
   });
   app.use(express.static(path.join(__dirname, '..', 'public')));

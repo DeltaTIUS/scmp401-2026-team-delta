@@ -1,3 +1,11 @@
 {
-  "rewrites": [{ "source": "/api/v1/:path*", "destination": "/api/index" }]
+  "rewrites": [
+    {
+      "source": "/api/v1/:path*",
+      "destination": "/api/index"
+    }
+  ],
+  "regions": [
+    "fra1"
+  ]
 }
