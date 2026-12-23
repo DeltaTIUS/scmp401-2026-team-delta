@@ -3,8 +3,11 @@
 
 import { api, session, onSessionExpired } from './api.js';
 import { h, clearBanners, showBanner } from './ui.js';
+import { icon } from './icons.js';
 import { loginView, mfaView, registerView } from './views-auth.js';
-import { dashboardView, transferView, receiptView, historyView } from './views-customer.js';
+import {
+  dashboardView, depositView, withdrawView, transferView, openSavingsView, receiptView, historyView,
+} from './views-customer.js';
 import { adminUsersView, adminAuditView, adminParametersView } from './views-admin.js';
 
 const ROUTES = {
@@ -13,6 +16,9 @@ const ROUTES = {
   '#/mfa': { view: mfaView, access: 'public', title: 'Two-factor verification' },
   '#/dashboard': { view: dashboardView, access: ['CUSTOMER'], title: 'Dashboard' },
   '#/transfer': { view: transferView, access: ['CUSTOMER'], title: 'Transfer money' },
+  '#/deposit': { view: depositView, access: ['CUSTOMER'], title: 'Deposit money' },
+  '#/withdraw': { view: withdrawView, access: ['CUSTOMER'], title: 'Withdraw money' },
+  '#/open-savings': { view: openSavingsView, access: ['CUSTOMER'], title: 'Open a Savings account' },
   '#/receipt': { view: receiptView, access: ['CUSTOMER'], title: 'Receipt' },
   '#/history': { view: historyView, access: ['CUSTOMER'], title: 'Transactions' },
   '#/admin/users': { view: adminUsersView, access: ['ADMIN'], title: 'Customer accounts' },
@@ -21,9 +27,10 @@ const ROUTES = {
 };
 
 const NAV = {
-  CUSTOMER: [['#/dashboard', 'Dashboard'], ['#/transfer', 'Transfer'], ['#/history', 'Transactions']],
-  ADMIN: [['#/admin/users', 'Customers'], ['#/admin/audit', 'Audit log'], ['#/admin/parameters', 'Parameters']],
-  AUDITOR: [['#/admin/audit', 'Audit log']],
+  CUSTOMER: [['#/dashboard', 'Home', 'home'], ['#/deposit', 'Deposit', 'deposit'], ['#/withdraw', 'Withdraw', 'withdraw'],
+    ['#/transfer', 'Transfer', 'transfer'], ['#/history', 'History', 'list']],
+  ADMIN: [['#/admin/users', 'Customers', 'users'], ['#/admin/audit', 'Audit log', 'shield'], ['#/admin/parameters', 'Limits', 'sliders']],
+  AUDITOR: [['#/admin/audit', 'Audit log', 'shield']],
 };
 
 const HOME = { CUSTOMER: '#/dashboard', ADMIN: '#/admin/users', AUDITOR: '#/admin/audit' };
@@ -41,15 +48,41 @@ function go(hash) {
 function renderHeader(user, current) {
   const header = document.getElementById('site-header');
   const nav = user && NAV[user.role]
-    ? h('nav', { 'aria-label': 'Main' }, h('ul', { class: 'nav' }, NAV[user.role].map(([href, label]) =>
-      h('li', {}, h('a', { href, class: 'nav-link', 'aria-current': current === href ? 'page' : false }, label)))))
+    ? h('nav', { 'aria-label': 'Main' }, h('ul', { class: 'nav' }, NAV[user.role].map(([href, label, name]) =>
+      h('li', {}, h('a', { href, class: 'nav-link', 'aria-current': current === href ? 'page' : false }, icon(name), h('span', {}, label))))))
     : null;
   header.replaceChildren(h('div', { class: 'container header-inner' },
-    h('a', { href: homeFor(user), class: 'brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }, '◆'), 'SecureBank'),
+    h('a', { href: homeFor(user), class: 'brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }, icon('shield', 22)), 'SecureBank'),
     nav,
-    user ? h('div', { class: 'user-box' },
-      h('span', { class: 'user-name' }, user.fullName, h('span', { class: 'role-tag' }, user.role)),
-      h('button', { type: 'button', class: 'btn btn-on-dark btn-sm', onclick: () => logout() }, 'Log out')) : null));
+    h('div', { class: 'user-box' },
+      themeButton(),
+      user ? [h('span', { class: 'user-name' }, user.fullName, user.role === 'CUSTOMER' ? null : h('span', { class: 'role-tag' }, user.role)),
+        h('button', { type: 'button', class: 'btn-icon', 'aria-label': 'Log out', title: 'Log out', onclick: () => logout() }, icon('logout'))] : null)));
+}
+
+// ---------- Light and dark mode (only this choice is saved in the browser) ----------
+const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+const isDark = () => (document.documentElement.dataset.theme || (systemDark.matches ? 'dark' : 'light')) === 'dark';
+try {
+  const saved = localStorage.getItem('theme');
+  if (saved === 'dark' || saved === 'light') document.documentElement.dataset.theme = saved;
+} catch { /* storage can be blocked: follow the system setting */ }
+
+function themeButton() {
+  const button = h('button', { type: 'button', class: 'btn-icon', onclick: () => {
+    const next = isDark() ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem('theme', next); } catch { /* not saved, still works now */ }
+    paint();
+  } });
+  const paint = () => {
+    const label = isDark() ? 'Use light mode' : 'Use dark mode';
+    button.replaceChildren(icon(isDark() ? 'sun' : 'moon'));
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  };
+  paint();
+  return button;
 }
 
 function render() {
