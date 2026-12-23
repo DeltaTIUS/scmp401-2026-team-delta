@@ -82,6 +82,9 @@ export const api = {
 
   myAccounts: () => request('GET', '/accounts/me'),
   transfer: (body, idempotencyKey) => request('POST', '/transfers', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
+  deposit: (body, idempotencyKey) => request('POST', '/transactions/deposit', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
+  withdraw: (body, idempotencyKey) => request('POST', '/transactions/withdraw', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
+  openSavings: (body, idempotencyKey) => request('POST', '/accounts', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
   history: (filters) => request('GET', `/transactions/history${qs(zeroBased(filters))}`),
 
   adminUsers: (query) => request('GET', `/admin/users${qs({ query })}`),
