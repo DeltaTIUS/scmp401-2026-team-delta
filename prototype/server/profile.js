@@ -32,8 +32,12 @@ function cardFor(account, holder, secret) {
   };
 }
 
+// Letters of any language, with spaces and . ' ’ - inside. Used by sign-up and Settings.
+const isValidName = (v) => typeof v === 'string' && v.trim().length >= 2 && v.length <= 100
+  && /^[\p{L}\p{M}][\p{L}\p{M} .'’-]*$/u.test(v.trim());
+
 function registerProfileRoutes(api, {
-  db, auth, requireRole, audit, rateLimit, codeIsValid, endSession, ApiError, secret, passwordRule, bcryptCost,
+  db, auth, requireRole, audit, rateLimit, codeIsValid, useCode, endSession, renewSession, ApiError, secret, passwordRule, bcryptCost,
 }) {
   const profile = (u) => ({ fullName: u.full_name, email: u.email, phone: u.phone, role: u.role });
 
@@ -41,7 +45,7 @@ function registerProfileRoutes(api, {
 
   api.patch('/me', auth, async (req, res) => {
     const name = typeof req.body?.fullName === 'string' ? req.body.fullName.trim().replace(/\s+/g, ' ') : '';
-    if (name.length < 2 || name.length > 100 || !/^[\p{L}\p{M}][\p{L}\p{M} .'’-]*$/u.test(name)) {
+    if (!isValidName(name)) {
       throw new ApiError(400, 'ERR_VALIDATION', 'Enter a name of 2 to 100 letters.');
     }
     await db.withTx(async (c) => {
@@ -64,8 +68,8 @@ function registerProfileRoutes(api, {
     }
     const { user_id: userId, password_hash: hash } = req.user;
     const passwordOk = await bcrypt.compare(currentPassword, hash);
-    const codeOk = await codeIsValid(userId, code);
-    if (!passwordOk || !codeOk) {
+    const codeId = await codeIsValid(userId, code);
+    if (!passwordOk || !codeId) {
       await audit(db, { req, actor: userId, type: 'PASSWORD_CHANGE_FAILED', result: 'FAILURE' });
       const { rows } = await db.query(`INSERT INTO auth.mfa_attempts (token_id, wrong_codes, expires_at)
         VALUES ($1, 1, now() + interval '1 day') ON CONFLICT (token_id)
@@ -75,16 +79,21 @@ function registerProfileRoutes(api, {
         throw new ApiError(401, 'ERR_SESSION_EXPIRED', 'Too many wrong tries. Please log in again.');
       }
       // One message for both, so it does not tell which of the two was right.
-      throw new ApiError(400, 'ERR_WRONG_DETAILS', 'The current password or the code is not correct.');
+      const left = MAX_WRONG - rows[0].wrong_codes;
+      throw new ApiError(400, 'ERR_WRONG_DETAILS',
+        `The current password or the code is not correct. You have ${left} ${left === 1 ? 'try' : 'tries'} left.`);
     }
     if (newPassword === currentPassword) {
       throw new ApiError(400, 'ERR_VALIDATION', 'Choose a password that is different from the current one.');
     }
+    await useCode(codeId, 400);
     const newHash = await bcrypt.hash(newPassword, bcryptCost);
     await db.withTx(async (c) => {
       await c.query('UPDATE auth.users SET password_hash = $1 WHERE user_id = $2', [newHash, userId]);
+      await c.query('DELETE FROM auth.mfa_attempts WHERE token_id = $1', [req.claims.sid]); // the count starts again
       await audit(c, { req, actor: userId, type: 'PASSWORD_CHANGED' });
     });
+    await renewSession(req, res);
     res.status(204).end();
   });
 
@@ -97,4 +106,4 @@ function registerProfileRoutes(api, {
   });
 }
 
-module.exports = { registerProfileRoutes, cardFor, luhnDigit };
+module.exports = { registerProfileRoutes, isValidName, cardFor, luhnDigit };

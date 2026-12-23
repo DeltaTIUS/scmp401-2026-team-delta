@@ -25,7 +25,9 @@ async function start(options) {
   await new Promise((r) => server.once('listening', r));
   servers.push(server);
   const base = `http://127.0.0.1:${server.address().port}/api/v1`;
-  return async (method, path, { token, body, cookie, key = crypto.randomUUID() } = {}) => {
+  return async (method, path, { token, body, cookie, keepCodes = false, key = crypto.randomUUID() } = {}) => {
+    // Each code works once, but the tests log in more often than every 30 seconds: forget used codes (version 8 ids).
+    if (body?.code && !keepCodes) await ctx.pool.query("DELETE FROM auth.revoked_tokens WHERE substr(token_id::text, 15, 1) = '8'");
     const res = await fetch(base + path, {
       method,
       headers: {
@@ -247,7 +249,10 @@ test('withdrawals stop at $2,000 in 24 hours, also when they arrive together', a
   assert.deepEqual(results.map((r) => r.status).sort(), [201, 201, 400]);
   assert.equal(results.find((r) => r.status === 400).body.error.code, 'ERR_LIMIT_EXCEEDED');
   assert.equal((await take('200.01')).status, 400);
+  assert.equal((await live('GET', '/accounts/me', { token: c.token })).body[0].cashLeft, 200);
+  assert.match((await take(500)).body.error.message, /\$2,000\.00 .* \$200\.00 left/);
   assert.equal((await take(200)).status, 201);
+  assert.equal((await live('GET', '/accounts/me', { token: c.token })).body[0].cashLeft, 0);
   assert.equal(await c.balance(), 3000);
 });
 
@@ -268,6 +273,8 @@ test('another bank (demo): money leaves once, and history shows the bank', async
   const { items } = (await live('GET', '/transactions/history?type=TRANSFER_EXTERNAL', { token: c.token })).body;
   const done = items.find((t) => t.status === 'COMPLETED');
   assert.deepEqual([done.to, done.toBank, done.direction], ['AB1234567890', 'Beta Demo Bank', 'OUT']);
+  const refused = items.find((t) => t.status === 'FAILED');
+  assert.deepEqual([refused.to, refused.toBank, refused.failureCode], ['AB1234567890', 'Beta Demo Bank', 'ERR_INSUFFICIENT_FUNDS']);
 });
 
 test('my card: valid number, always the same, different for each customer', async () => {
@@ -293,12 +300,62 @@ test('settings: change the name, and the password only with the old one and a co
   assert.equal((await change('Strong@123', 'weak', good())).body.error.code, 'ERR_WEAK_PASSWORD');
   assert.equal((await change('Wrong@123', 'Newer@456', good())).body.error.code, 'ERR_WRONG_DETAILS');
   assert.equal((await change('Strong@123', 'Newer@456', wrongCode(c.secret))).body.error.code, 'ERR_WRONG_DETAILS');
-  assert.equal((await change('Strong@123', 'Newer@456', good())).status, 204);
+  const changed = await change('Strong@123', 'Newer@456', good());
+  assert.equal(changed.status, 204);
+  c.token = changed.headers.get('x-access-token');
   const signIn = (password) => live('POST', '/auth/login', { body: { email: c.email, password } });
   assert.equal((await signIn('Strong@123')).status, 401);
   assert.equal((await signIn('Newer@456')).status, 200);
-  assert.equal((await change('Wrong@123', 'Other@789', good())).status, 401); // third wrong try ends the login
+  // The count started again after the change: three new tries, and the message says how many are left.
+  assert.match((await change('Wrong@123', 'Other@789', good())).body.error.message, /2 tries left/);
+  assert.match((await change('Wrong@123', 'Other@789', good())).body.error.message, /1 try left/);
+  assert.match((await change('Wrong@123', 'Other@789', good())).body.error.message, /Too many wrong tries/);
   assert.equal((await live('GET', '/me', { token: c.token })).status, 401);
+});
+
+test('an authenticator code works once, and trying it again is not a wrong code', async () => {
+  const start1 = (body) => live('POST', '/auth/login', { body });
+  const user = { email: 'omar@demo.bank', password: 'Demo@1234' };
+  const code = totp.currentCode(seededSecret(user.email));
+  const verify = async (keepCodes) => live('POST', '/auth/mfa/verify', { keepCodes, body: { mfaToken: (await start1(user)).body.mfaToken, code } });
+  assert.equal((await verify(false)).status, 200);
+  const { body: { mfaToken } } = await start1(user);
+  for (let i = 0; i < 4; i += 1) {
+    const again = await other('POST', '/auth/mfa/verify', { keepCodes: true, body: { mfaToken, code } });
+    assert.deepEqual([again.status, again.body.error.code], [401, 'ERR_CODE_USED']);
+  }
+  const next = totp.currentCode(seededSecret(user.email), Date.now() + 30000);
+  assert.equal((await live('POST', '/auth/mfa/verify', { keepCodes: true, body: { mfaToken, code: next } })).status, 200);
+});
+
+test('a password change logs out every other device, this one continues', async () => {
+  const c = await newCustomer(15);
+  const signIn = async (password) => {
+    const { body } = await live('POST', '/auth/login', { body: { email: c.email, password } });
+    return live('POST', '/auth/mfa/verify', { body: { mfaToken: body.mfaToken, code: totp.currentCode(c.secret) } });
+  };
+  const phone = await signIn('Strong@123');
+  const waiting = await live('POST', '/auth/login', { body: { email: c.email, password: 'Strong@123' } }); // old password, code not entered yet
+  const changed = await live('POST', '/me/password', { token: c.token, body: { currentPassword: 'Strong@123', newPassword: 'Newer@456', code: totp.currentCode(c.secret) } });
+  assert.equal(changed.status, 204);
+  assert.equal((await live('GET', '/me', { token: changed.headers.get('x-access-token') })).status, 200);
+  assert.equal((await other('GET', '/me', { token: phone.body.accessToken })).body.error.code, 'ERR_SESSION_EXPIRED');
+  assert.equal((await other('POST', '/auth/session', { body: { sessionId: phone.body.sessionId }, cookie: phone.headers.get('set-cookie').split(';')[0] })).status, 401);
+  assert.equal((await live('POST', '/auth/mfa/verify', { body: { mfaToken: waiting.body.mfaToken, code: totp.currentCode(c.secret) } })).status, 401);
+  assert.equal((await signIn('Newer@456')).status, 200);
+});
+
+test('strange input is refused politely, and every answer has the browser protections', async () => {
+  const reg = (fullName) => live('POST', '/auth/register', { body: { fullName, email: 'odd@test.bank', phone: '+9647500000899', password: 'Strong@123' } });
+  assert.equal((await reg('<img src=x>')).status, 400);
+  assert.equal((await reg('A\0b')).status, 400);
+  assert.equal((await live('POST', '/auth/login', { body: { email: 'a\0@x.bank', password: 'x' } })).status, 400);
+  const headers = require('../security-headers');
+  const res = await live('GET', '/transactions/history?type=%00');
+  assert.equal(res.status, 400);
+  for (const [name, value] of Object.entries(headers)) assert.equal(res.headers.get(name), value);
+  const onVercel = require('../../vercel.json').headers[0].headers;
+  assert.deepEqual(Object.fromEntries(onVercel.map((x) => [x.key, x.value])), headers);
 });
 
 test('the demo users have about 30 days of history for the chart', async () => {

@@ -142,7 +142,7 @@ function render() {
   timers.forEach(clearInterval);
   timers = [];
   clearBanners();
-  takePayLink();
+  const badPayLink = takePayLink() === false;
   const hash = ROUTES[location.hash] ? location.hash : homeFor(session.user);
   const route = ROUTES[hash];
   const user = session.user;
@@ -162,6 +162,7 @@ function render() {
   if (location.hash !== hash) return; // the view redirected (for example no pending 2FA step)
   main.replaceChildren(page);
   // Move focus to the page heading so screen-reader users hear the new page.
+  if (badPayLink) showBanner('error', 'This payment link is not complete. Ask for the account number, or scan the code again.');
   const heading = main.querySelector('h1');
   if (heading) heading.focus({ preventScroll: true });
 }
@@ -185,15 +186,16 @@ setInterval(() => {
   }
 }, 10000);
 
-onSessionExpired(() => {
+onSessionExpired((err) => {
   session.clear();
   go('#/login');
-  showBanner('info', 'Your session has expired. Please log in again.', 'ERR_SESSION_EXPIRED');
+  // The server says why: 15 minutes without activity, a changed password, or too many wrong tries.
+  showBanner('info', err.code === 'ERR_SESSION_EXPIRED' ? err.message : 'Your session has expired. Please log in again.', 'ERR_SESSION_EXPIRED');
 });
 
 // Optional 12-column grid overlay for wireframe screenshots: add ?grid=1 to the URL.
 if (new URLSearchParams(location.search).has('grid')) document.body.classList.add('show-grid');
 
-window.addEventListener('hashchange', render);
+// Only popstate: a click on a link fires both popstate and hashchange, and the page would load twice.
 window.addEventListener('popstate', render);
 restoreSession().finally(render); // after a reload, continue on the same page

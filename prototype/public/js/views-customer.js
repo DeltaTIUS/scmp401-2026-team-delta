@@ -12,7 +12,6 @@ import { usePayLink } from './pay-link.js';
 import { balanceSeries, monthSummary, cents } from './insights.js';
 
 const SAVINGS_MIN = 100; // B_min, SR-2.3
-const DAILY_WITHDRAWAL = 2000; // the server checks it (server/rules.js)
 // Demo names only: no real bank is contacted. Same list as server/rules.js.
 const OTHER_BANKS = ['Alpha Demo Bank', 'Beta Demo Bank', 'Gamma Demo Bank', 'Epsilon Demo Bank'];
 const withBank = (number, bank) => (bank ? `${bank}, ${formatAccountNumber(number)}` : formatAccountNumber(number));
@@ -229,14 +228,22 @@ function cashView({ go }, kind) {
     const preview = h('p', { class: 'preview', 'aria-live': 'polite' });
     const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, deposit ? 'Review deposit' : 'Review withdrawal');
     const account = () => accounts.find((a) => a.accountId === select.value);
+    // The most that can leave as cash now: the balance rule and what is left of the 24-hour cash limit.
+    const most = () => Math.max(0, Math.min(account().available, account().cashLeft));
+    const rulesText = h('p', { class: 'muted small' });
     const after = (value) => (cents(account().balance) + (deposit ? 1 : -1) * cents(value)) / 100;
 
     function refresh() {
       const value = parseAmount(amount);
       amountField.setError('');
-      preview.textContent = value && (deposit || cents(value) <= cents(account().available))
+      if (!deposit) {
+        const a = account();
+        rulesText.textContent = `Cash limit: ${money(a.cashLimit)} from one account in 24 hours, ${money(a.cashLeft)} left now. ${a.type === 'CURRENT'
+          ? `This account can go down to ${money(-a.overdraftLimit)} (overdraft).` : `Savings must keep ${money(SAVINGS_MIN)}.`}`;
+      }
+      preview.textContent = value && (deposit || cents(value) <= cents(most()))
         ? `Balance after: ${money(after(value))}`
-        : deposit ? `Balance now: ${money(account().balance)}` : `Available to withdraw: ${money(Math.max(0, account().available))}`;
+        : deposit ? `Balance now: ${money(account().balance)}` : `Available to withdraw: ${money(most())}`;
     }
     [select, amount].forEach((el) => el.addEventListener('input', refresh));
     refresh();
@@ -248,6 +255,11 @@ function cashView({ go }, kind) {
       const value = parseAmount(amount);
       if (!value) { amountField.setError(AMOUNT_ERROR); amount.focus(); return; }
       if (!deposit && cents(value) > cents(a.available)) { await insufficientFundsModal(a, Number(value)); amount.focus(); return; }
+      if (!deposit && cents(value) > cents(a.cashLeft)) {
+        amountField.setError(`Over the cash limit. You can withdraw ${money(a.cashLeft)} from this account now.`);
+        amount.focus();
+        return;
+      }
       const balance = after(value);
       const overdraft = !deposit && balance < 0;
       await confirmMovement({
@@ -264,7 +276,7 @@ function cashView({ go }, kind) {
     } },
     field({ label: deposit ? 'Deposit into' : 'Withdraw from', input: select, lead: deposit ? 'deposit' : 'withdraw' }), amountField,
     quickAmounts(amount, [20, 50, 100, 200]), preview,
-    deposit ? null : h('p', { class: 'muted small' }, `Cash limit: ${money(DAILY_WITHDRAWAL)} from one account in 24 hours. A Current account can go down to -$500.00 (overdraft). Savings must keep ${money(SAVINGS_MIN)}.`),
+    deposit ? null : rulesText,
     h('div', { class: 'form-actions' }, submit, h('a', { class: 'btn btn-secondary btn-block', href: '#/dashboard' }, 'Cancel'))));
   }).catch(ignoreExpired);
 
@@ -522,7 +534,7 @@ export function receiptView({ go }) {
   const rows = [
     ['Transaction ID', h('code', {}, r.transactionId)],
     ['Date and time', dateTime(r.createdAt)],
-    ['Type', TYPE_LABELS[r.type]],
+    ['Type', titleOf({ ...r, direction: 'OUT' })],
     ...(r.from ? [['From', formatAccountNumber(r.from)]] : []),
     ...(r.to ? [['To', h('span', { class: 'with-copy' }, withBank(r.to, r.toBank), copyButton(r.to, 'Copy this account number'))]] : []),
     ['Amount', h('strong', {}, money(r.amount))],

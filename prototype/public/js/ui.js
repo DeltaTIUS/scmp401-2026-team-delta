@@ -10,6 +10,7 @@ export function h(tag, attrs = {}, ...children) {
     if (value === false || value === null || value === undefined) continue;
     if (key.startsWith('on') && typeof value === 'function') el.addEventListener(key.slice(2), value);
     else if (key === 'class') el.className = value;
+    else if (key === 'style') el.style.cssText = value; // allowed by the Content-Security-Policy, a style attribute is not
     else if (key === 'dataset') Object.assign(el.dataset, value);
     else if (value === true) el.setAttribute(key, '');
     else el.setAttribute(key, value);
@@ -31,7 +32,8 @@ export const dateTime = (iso) => new Date(iso).toLocaleString('en-GB', { dateSty
 // so send the first and the last moment of that day.
 export const dayStart = (day) => (day ? new Date(`${day}T00:00:00`).toISOString() : '');
 export const dayEnd = (day) => (day ? new Date(`${day}T23:59:59.999`).toISOString() : '');
-export const formatAccountNumber = (n) => `${n.slice(0, 4)} ${n.slice(4, 8)} ${n.slice(8)}`;
+// Groups of four: 1000 0000 01, and the same for a longer number at another bank.
+export const formatAccountNumber = (n) => n.replace(/(.{4})(?=.)/g, '$1 ');
 
 // Copies a number and shows a tick for a moment. text: also write the label on the button.
 export function copyButton(value, label, { text = false } = {}) {

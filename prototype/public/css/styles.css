@@ -29,7 +29,7 @@
   --bg: #f5f8ff; --surface: #ffffff; --soft: #eef3ff; --text: #0f1e46; --muted: #56668f;
   --border: #dce5fb; --control: #7a8bb8; --link: #1747e6; --ring: rgba(23, 71, 230, .18);
   --mist: #e9f0ff; --mist-text: #1747e6;
-  --green: #0c8255; --green-bg: #e3f6ee; --red: #c9343c; --red-bg: #fdecee;
+  --green: #0a7a4f; --green-bg: #e3f6ee; --red: #c9343c; --red-bg: #fdecee;
   --warn: #8a4b00; --warn-bg: #fff4e0; --info: #1739b0; --info-bg: #e9f0ff;
   --in: #1747e6; --out: #0b2da8;
   --side-bg: linear-gradient(180deg, #1747e6 0%, #0b2da8 100%);
@@ -374,7 +374,7 @@ textarea.input { min-height: 96px; resize: vertical; }
 .badge-bad { background: var(--red-bg); color: var(--red); }
 .badge-warn { background: var(--warn-bg); color: var(--warn); }
 .badge-muted { background: var(--soft); color: var(--muted); }
-.table-wrap { overflow-x: auto; }
+.table-wrap { overflow-x: auto; position: relative; }
 .table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 .table th { text-align: left; color: var(--muted); font-weight: 600; font-size: .8rem; border-bottom: 1px solid var(--border); padding: 0 12px 12px; white-space: nowrap; }
 .table td { border-bottom: 1px solid var(--border); padding: 13px 12px; vertical-align: middle; }
