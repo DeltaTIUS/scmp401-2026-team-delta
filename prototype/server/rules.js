@@ -48,4 +48,14 @@ function checkDebit(account, amountCents, savingsMinCents) {
   return null;
 }
 
-module.exports = { toCents, toDollars, availableCents, checkDebit, MAX_CENTS };
+// Cash limit: how much can be withdrawn from one account in 24 hours. It comes on top
+// of the balance rules above and does not apply to transfers.
+const DAILY_WITHDRAWAL_CENTS = 200000; // $2,000.00
+
+// Banks for the "Another bank" demo. They are made up: no real bank is contacted.
+const OTHER_BANKS = ['Alpha Demo Bank', 'Beta Demo Bank', 'Gamma Demo Bank', 'Epsilon Demo Bank'];
+const OTHER_BANK_ACCOUNT_RE = /^[A-Z0-9]{8,34}$/;
+
+module.exports = {
+  toCents, toDollars, availableCents, checkDebit, MAX_CENTS, DAILY_WITHDRAWAL_CENTS, OTHER_BANKS, OTHER_BANK_ACCOUNT_RE,
+};

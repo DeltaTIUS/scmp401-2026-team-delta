@@ -32,13 +32,29 @@ export const dateTime = (iso) => new Date(iso).toLocaleString('en-GB', { dateSty
 export const dayStart = (day) => (day ? new Date(`${day}T00:00:00`).toISOString() : '');
 export const dayEnd = (day) => (day ? new Date(`${day}T23:59:59.999`).toISOString() : '');
 export const formatAccountNumber = (n) => `${n.slice(0, 4)} ${n.slice(4, 8)} ${n.slice(8)}`;
+
+// Copies a number and shows a tick for a moment. text: also write the label on the button.
+export function copyButton(value, label, { text = false } = {}) {
+  const name = h('span', { class: text ? '' : 'sr-only', 'aria-live': 'polite' }, label);
+  const paint = (iconName, words) => { name.textContent = words; button.replaceChildren(icon(iconName, text ? 20 : 18), name); };
+  const button = h('button', { type: 'button', class: text ? 'btn btn-secondary' : 'copy-button', title: label, onclick: async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      paint('check', 'Copied');
+      setTimeout(() => paint('copy', label), 1600);
+    } catch { showBanner('error', `Copying is not allowed in this browser. The number is ${value}.`); }
+  } });
+  paint('copy', label);
+  return button;
+}
+
 export const shortId = (id) => (id ? `${id.slice(0, 8)}…` : '');
 
 export const TYPE_LABELS = {
   DEPOSIT: 'Deposit',
   WITHDRAWAL: 'Withdrawal',
   TRANSFER_INTERNAL: 'Transfer (own accounts)',
-  TRANSFER_EXTERNAL: 'Transfer (other customer)',
+  TRANSFER_EXTERNAL: 'Transfer (sent or received)',
   INTEREST: 'Interest',
 };
 
@@ -50,6 +66,7 @@ export const FAILURE_TEXT = {
   ERR_ACCOUNT_NOT_FOUND: 'Account not found',
   ERR_SAME_ACCOUNT: 'Same account on both sides',
   ERR_VALIDATION: 'Details not valid',
+  ERR_LIMIT_EXCEEDED: 'Over the daily cash limit',
 };
 
 // ---------- Banners (role="alert" so screen readers announce them) ----------

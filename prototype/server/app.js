@@ -14,6 +14,7 @@ const jwt = require('jsonwebtoken');
 const { BCRYPT_COST } = require('./db');
 const { inTransaction } = require('./pg');
 const { registerMoneyRoutes } = require('./money');
+const { registerProfileRoutes } = require('./profile');
 const totp = require('./totp');
 const rules = require('./rules');
 
@@ -390,15 +391,19 @@ function createApp({
     res.json(sessionResponse(res, user, sessionId));
   });
 
-  api.post('/auth/logout', auth, async (req, res) => {
+  async function endSession(req, res) {
     // Tokens made by other requests of this login can be a little newer: block them for a full lifetime.
     await revoke(req.claims.sid, Math.floor(Date.now() / 1000) + ACCESS_TTL_SECONDS + 60);
     res.clearCookie(cookieName(req.claims.sid), cookieOptions);
+    res.removeHeader('X-Access-Token');
+  }
+
+  api.post('/auth/logout', auth, async (req, res) => {
+    await endSession(req, res);
     // Keep the two session tables small: expired rows are no longer needed.
     await pool.query('DELETE FROM auth.revoked_tokens WHERE expires_at < now()');
     await pool.query('DELETE FROM auth.mfa_attempts WHERE expires_at < now()');
     await audit(pool, { req, actor: req.user.user_id, type: 'LOGOUT' });
-    res.removeHeader('X-Access-Token');
     res.status(204).end();
   });
 
@@ -415,6 +420,12 @@ function createApp({
   registerMoneyRoutes(api, {
     db: { query: (text, params) => current().query(text, params), withTx },
     auth, requireRole, audit, param, ApiError,
+  });
+
+  registerProfileRoutes(api, {
+    db: { query: (text, params) => current().query(text, params), withTx },
+    auth, requireRole, audit, rateLimit, codeIsValid, endSession, ApiError, secret,
+    passwordRule: STRONG_PASSWORD_RE, bcryptCost: BCRYPT_COST,
   });
 
   api.get('/transactions/history', auth, requireRole('CUSTOMER'), async (req, res) => {
@@ -443,7 +454,10 @@ function createApp({
     const sqlWhere = where.join(' AND ');
     const { total } = await one(`SELECT COUNT(*) AS total FROM ledger.transactions t WHERE ${sqlWhere}`, args);
     const items = await rows(`SELECT t.*, s.account_number AS src_number, s.user_id AS src_user,
-        d.account_number AS dst_number, d.user_id AS dst_user
+        d.account_number AS dst_number, d.user_id AS dst_user,
+        CASE WHEN t.tx_type = 'TRANSFER_EXTERNAL' AND t.target_account_id IS NULL THEN
+          (SELECT l.details FROM audit.audit_logs l WHERE l.transaction_id = t.transaction_id
+            AND l.details LIKE 'BANK:%' LIMIT 1) END AS other_bank
       FROM ledger.transactions t
       LEFT JOIN account.accounts s ON s.account_id = t.source_account_id
       LEFT JOIN account.accounts d ON d.account_id = t.target_account_id
@@ -455,7 +469,8 @@ function createApp({
         transactionId: t.transaction_id,
         type: t.tx_type,
         from: t.src_number,
-        to: t.dst_number,
+        to: t.dst_number ?? t.other_bank?.split(':')[2] ?? null,
+        ...(t.other_bank && { toBank: t.other_bank.split(':')[1] }),
         amount: dollars(t.amount),
         direction: t.src_user === me && t.dst_user === me ? 'INTERNAL' : (t.src_user === me ? 'OUT' : 'IN'),
         status: t.status,

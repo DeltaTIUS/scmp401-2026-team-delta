@@ -227,6 +227,80 @@ test('open Savings from the Current account, through the real login (money.js wi
   assert.deepEqual(after, { CURRENT: 150, SAVINGS: 150 });
 });
 
+// A new customer with $5,000 in Current.
+async function newCustomer(n) {
+  const email = `extra${n}@test.bank`;
+  const reg = await live('POST', '/auth/register', { body: { fullName: 'Extra Test', email, phone: `+96475000008${n}`, password: 'Strong@123' } });
+  const secret = secretOf(reg.body.mfaSetup.otpauthUri);
+  const { body } = await live('POST', '/auth/mfa/enroll/verify', { body: { mfaToken: reg.body.mfaToken, code: totp.currentCode(secret) } });
+  const token = body.accessToken;
+  const [account] = (await live('GET', '/accounts/me', { token })).body;
+  await live('POST', '/transactions/deposit', { token, body: { accountId: account.accountId, amount: 5000 } });
+  const balance = async () => (await live('GET', '/accounts/me', { token })).body[0].balance;
+  return { email, secret, token, account, balance };
+}
+
+test('withdrawals stop at $2,000 in 24 hours, also when they arrive together', async () => {
+  const c = await newCustomer(10);
+  const take = (amount) => live('POST', '/transactions/withdraw', { token: c.token, body: { accountId: c.account.accountId, amount } });
+  const results = await Promise.all([take(900), take(900), take(900)]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [201, 201, 400]);
+  assert.equal(results.find((r) => r.status === 400).body.error.code, 'ERR_LIMIT_EXCEEDED');
+  assert.equal((await take('200.01')).status, 400);
+  assert.equal((await take(200)).status, 201);
+  assert.equal(await c.balance(), 3000);
+});
+
+test('another bank (demo): money leaves once, and history shows the bank', async () => {
+  const c = await newCustomer(11);
+  const body = { fromAccountId: c.account.accountId, toBank: 'Beta Demo Bank', toAccountNumber: 'ab12 3456 7890', amount: 100 };
+  const key = crypto.randomUUID();
+  const sent = await live('POST', '/transfers', { token: c.token, body, key });
+  assert.equal(sent.status, 201);
+  assert.equal(sent.body.type, 'TRANSFER_EXTERNAL');
+  assert.equal(sent.body.toBank, 'Beta Demo Bank');
+  assert.equal((await live('POST', '/transfers', { token: c.token, body, key })).status, 409);
+  assert.equal(await c.balance(), 4900);
+  assert.equal((await live('POST', '/transfers', { token: c.token, body: { ...body, toBank: 'Unknown' } })).status, 400);
+  assert.equal((await live('POST', '/transfers', { token: c.token, body: { ...body, toAccountNumber: '12' } })).status, 400);
+  assert.equal((await live('POST', '/transfers', { token: c.token, body: { ...body, amount: 5400.01 } })).body.error.code, 'ERR_INSUFFICIENT_FUNDS');
+  assert.equal(await c.balance(), 4900);
+  const { items } = (await live('GET', '/transactions/history?type=TRANSFER_EXTERNAL', { token: c.token })).body;
+  const done = items.find((t) => t.status === 'COMPLETED');
+  assert.deepEqual([done.to, done.toBank, done.direction], ['AB1234567890', 'Beta Demo Bank', 'OUT']);
+});
+
+test('my card: valid number, always the same, different for each customer', async () => {
+  const a = await newCustomer(12);
+  const b = await newCustomer(13);
+  const card = (await live('GET', '/me/card', { token: a.token })).body;
+  assert.match(card.number, /^9999\d{12}$/);
+  assert.match(card.cvc, /^\d{3}$/);
+  assert.match(card.expires, /^(0[1-9]|1[0-2])\/\d{2}$/);
+  assert.equal(require('../profile').luhnDigit(card.number.slice(0, 15)), card.number[15]);
+  assert.deepEqual((await other('GET', '/me/card', { token: a.token })).body, card);
+  assert.notEqual((await live('GET', '/me/card', { token: b.token })).body.number, card.number);
+  assert.equal((await live('GET', '/me/card')).status, 401);
+});
+
+test('settings: change the name, and the password only with the old one and a code', async () => {
+  const c = await newCustomer(14);
+  assert.equal((await live('PATCH', '/me', { token: c.token, body: { fullName: '<b>x</b>' } })).status, 400);
+  assert.equal((await live('PATCH', '/me', { token: c.token, body: { fullName: '  Ára  Exämple ' } })).body.fullName, 'Ára Exämple');
+  assert.equal((await live('GET', '/me', { token: c.token })).body.fullName, 'Ára Exämple');
+  const change = (currentPassword, newPassword, code) => live('POST', '/me/password', { token: c.token, body: { currentPassword, newPassword, code } });
+  const good = () => totp.currentCode(c.secret);
+  assert.equal((await change('Strong@123', 'weak', good())).body.error.code, 'ERR_WEAK_PASSWORD');
+  assert.equal((await change('Wrong@123', 'Newer@456', good())).body.error.code, 'ERR_WRONG_DETAILS');
+  assert.equal((await change('Strong@123', 'Newer@456', wrongCode(c.secret))).body.error.code, 'ERR_WRONG_DETAILS');
+  assert.equal((await change('Strong@123', 'Newer@456', good())).status, 204);
+  const signIn = (password) => live('POST', '/auth/login', { body: { email: c.email, password } });
+  assert.equal((await signIn('Strong@123')).status, 401);
+  assert.equal((await signIn('Newer@456')).status, 200);
+  assert.equal((await change('Wrong@123', 'Other@789', good())).status, 401); // third wrong try ends the login
+  assert.equal((await live('GET', '/me', { token: c.token })).status, 401);
+});
+
 test('the demo users have about 30 days of history for the chart', async () => {
   const token = await login('sara@demo.bank', 'Demo@1234');
   const history = (await live('GET', '/transactions/history?size=100', { token })).body;

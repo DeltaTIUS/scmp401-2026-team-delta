@@ -102,6 +102,11 @@ export const api = {
   verifyMfa: (mfaToken, code) => request('POST', '/auth/mfa/verify', { body: { mfaToken, code } }),
   logout: () => request('POST', '/auth/logout'),
 
+  me: () => request('GET', '/me'),
+  changeName: (fullName) => request('PATCH', '/me', { body: { fullName } }),
+  changePassword: (body) => request('POST', '/me/password', { body }),
+  myCard: () => request('GET', '/me/card'),
+
   myAccounts: () => request('GET', '/accounts/me'),
   transfer: (body, idempotencyKey) => request('POST', '/transfers', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
   deposit: (body, idempotencyKey) => request('POST', '/transactions/deposit', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
