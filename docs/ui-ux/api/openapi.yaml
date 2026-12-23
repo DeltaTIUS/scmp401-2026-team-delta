@@ -11,14 +11,14 @@ info:
       MFA verify calls needs `Authorization: Bearer <accessToken>`.
     - The access token lives 15 minutes and is re-issued while the session is active.
       The front end keeps it in memory only, never in localStorage.
-    - Money-moving POSTs (transfers, deposit, withdraw) need an `Idempotency-Key` header
+    - Money-moving POSTs (transfers, deposit, withdraw, open account) need an `Idempotency-Key` header
       (UUID). The key is stored as `ledger.transactions.request_id` (UNIQUE).
     - Every error uses the same `Error` body.
     - "External" transfer means another customer's account in our bank, by its 10-digit
       account number. Transfers to other banks need a payment network and are future scope.
 servers:
   - url: http://localhost:3000/api/v1
-    description: Prototype v1.0 (Node.js + Express + SQLite)
+    description: Prototype (Node.js + Express + PostgreSQL); hosted on Vercel with the database on Neon
   - url: https://bank.example.com/api/v1
     description: Production design (Milestone 2 architecture)
 tags:
@@ -65,6 +65,7 @@ paths:
                 mfaToken: enroll.8d2a41.example
         '400': { $ref: '#/components/responses/BadRequest' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
 
@@ -171,6 +172,41 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
+
+  /accounts:
+    post:
+      tags: [Accounts]
+      summary: Open a Savings account, funded from the caller's Current account; audited as ACCOUNT_OPENED
+      description: |
+        Registration opens the Current account; this opens the one Savings account a customer may have.
+        The amount (at least SAVINGS_MIN_BALANCE, 100.00) moves from the caller's own Current account
+        in one transaction: new account, both balances, a TRANSFER_INTERNAL ledger row (request_id =
+        Idempotency-Key) and the audit row, or nothing. The Current account is locked with
+        SELECT ... FOR UPDATE. Savings start with the customer's own money: the amount may not use the
+        overdraft (amount <= Current balance). A frozen customer cannot open an account.
+      operationId: openAccount
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OpenAccountRequest' }
+            example: { type: SAVINGS, fromAccountId: 1f0e4b2a-6c3d-4e5f-9a8b-7c6d5e4f3a21, amount: 150.00 }
+      responses:
+        '201':
+          description: Account opened
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+              example: { accountId: 3b8c9d0e-2f3a-4b4c-9d5e-7f8a9b0c1d23, accountNumber: '4821930576', type: SAVINGS, balance: 150.00, overdraftLimit: 0.00, available: 50.00, currency: USD, status: ACTIVE }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
 
   /transfers:
     post:
@@ -483,7 +519,7 @@ components:
           example:
             error: { code: ERR_ACCOUNT_NOT_FOUND, message: No account with that number., requestId: 7a3b... }
     Conflict:
-      description: ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_PHONE_TAKEN, ERR_ALREADY_IN_STATE
+      description: ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_PHONE_TAKEN, ERR_ALREADY_IN_STATE, ERR_SAVINGS_EXISTS
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -522,7 +558,7 @@ components:
                      ERR_INVALID_CREDENTIALS, ERR_INVALID_MFA, ERR_SESSION_EXPIRED, ERR_UNAUTHORIZED,
                      ERR_ACCOUNT_LOCKED, ERR_ACCOUNT_FROZEN, ERR_FORBIDDEN,
                      ERR_ACCOUNT_NOT_FOUND, ERR_USER_NOT_FOUND, ERR_PARAMETER_NOT_FOUND, ERR_NOT_FOUND,
-                     ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_PHONE_TAKEN, ERR_ALREADY_IN_STATE,
+                     ERR_DUPLICATE_REQUEST, ERR_EMAIL_TAKEN, ERR_PHONE_TAKEN, ERR_ALREADY_IN_STATE, ERR_SAVINGS_EXISTS,
                      ERR_RATE_LIMITED, ERR_INTERNAL, ERR_SERVICE_UNAVAILABLE]
             message: { type: string, description: Safe text for the user; never a stack trace }
             requestId: { type: string, description: Correlates with the server log and audit trail }
@@ -616,6 +652,13 @@ components:
         available: { allOf: [ { $ref: '#/components/schemas/Money' } ], description: 'Current: balance + overdraftLimit. Savings: balance - 100.00' }
         currency: { type: string, example: USD }
         status: { type: string, enum: [ACTIVE, FROZEN, CLOSED] }
+    OpenAccountRequest:
+      type: object
+      required: [type, fromAccountId, amount]
+      properties:
+        type: { type: string, enum: [SAVINGS] }
+        fromAccountId: { type: string, format: uuid, description: The caller's own Current account }
+        amount: { allOf: [ { $ref: '#/components/schemas/Money' } ], description: 'At least 100.00 and at most the Current balance (no overdraft)' }
     TransferRequest:
       type: object
       description: Give toAccountId (own account, internal) or toAccountNumber (another customer in our bank, external), not both.
