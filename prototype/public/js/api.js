@@ -40,6 +40,7 @@ async function request(method, path, { body, token, headers = {} } = {}) {
   try {
     res = await fetch(`/api/v1${path}`, {
       method,
+      cache: 'no-store', // a saved reply would bring back an old token and old balances
       headers: {
         Accept: 'application/json',
         ...(body !== undefined && { 'Content-Type': 'application/json' }),

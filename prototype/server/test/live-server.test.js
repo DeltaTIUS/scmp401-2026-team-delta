@@ -36,7 +36,7 @@ async function start(options) {
       body: body && JSON.stringify(body),
     });
     const text = await res.text();
-    return { status: res.status, body: text ? JSON.parse(text) : null };
+    return { status: res.status, headers: res.headers, body: text ? JSON.parse(text) : null };
   };
 }
 
@@ -145,6 +145,14 @@ test('logout on one server instance is seen by every other instance', async () =
   assert.equal((await other('GET', '/accounts/me', { token })).status, 200);
   assert.equal((await live('POST', '/auth/logout', { token })).status, 204);
   assert.equal((await other('GET', '/accounts/me', { token })).status, 401);
+});
+
+test('API replies are never kept by the browser, so an old token cannot come back', async () => {
+  const token = await login('sara@demo.bank', 'Demo@1234');
+  const res = await live('GET', '/accounts/me', { token });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('etag'), null);
 });
 
 test('five transfers at once cannot overdraw: row locks let only the ones that fit through', async () => {
