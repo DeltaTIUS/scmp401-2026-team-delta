@@ -4,8 +4,6 @@ import { api, session } from './api.js';
 import { h, field, showBanner, showError, clearBanners } from './ui.js';
 import { qrImage } from './qr.js';
 
-// The demo logins are only for the copy that runs on your own computer. The live site never shows them.
-const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
 
 const PASSWORD_RULES = [
   [/.{8,}/, 'At least 8 characters'],
@@ -69,14 +67,7 @@ export function loginView({ go }) {
       h('p', { class: 'step-label' }, 'Step 1 of 2 · Password'),
       h('h1', { id: 'page-title', tabindex: '-1' }, 'Log in to SecureBank'),
       form,
-      h('p', { class: 'muted center' }, 'New customer? ', h('a', { href: '#/register' }, 'Create an account'))),
-    LOCAL && h('aside', { class: 'card demo-card', 'aria-label': 'Demo accounts' },
-      h('h2', {}, 'Prototype demo logins'),
-      h('ul', { class: 'plain-list' },
-        h('li', {}, h('code', {}, 'sara@demo.bank'), ' / ', h('code', {}, 'Demo@1234'), ' · customer'),
-        h('li', {}, h('code', {}, 'omar@demo.bank'), ' / ', h('code', {}, 'Demo@1234'), ' · customer'),
-        h('li', {}, h('code', {}, 'admin@demo.bank'), ' / ', h('code', {}, 'Admin@1234'), ' · admin')),
-      h('p', { class: 'muted' }, 'Test 2FA code: ', h('code', {}, '123456'), '. All data is fake.')));
+      h('p', { class: 'muted center' }, 'New customer? ', h('a', { href: '#/register' }, 'Create an account'))));
 }
 
 // ---------- 2FA prompt ----------
@@ -125,7 +116,7 @@ export function mfaView({ go }) {
       h('h1', { id: 'page-title', tabindex: '-1' }, 'Two-factor verification'),
       h('p', {}, 'Signed in as ', h('strong', {}, pending.email), '. No account data is shown until the code is verified.'),
       form,
-      h('p', { class: 'muted' }, 'You have 3 tries.', LOCAL ? ' Local demo code: 123456.' : ''),
+      h('p', { class: 'muted' }, 'You have 3 tries.'),
       h('p', { class: 'center' }, h('a', { href: '#/login', onclick: () => session.clear() }, 'Cancel and start again'))));
 }
 
@@ -205,7 +196,7 @@ export function registerView({ go }) {
         h('p', { class: 'muted small' }, 'Cannot scan it? Type this key into the app instead:'),
         h('p', { class: 'secret', 'aria-label': `Secret key ${secret.split('').join(' ')}` },
           secret.match(/.{1,4}/g).join(' '))]
-      : [h('p', {}, res.mfaSetup.phone ? `We sent a code by SMS to ${res.mfaSetup.phone}.` : 'We sent a code by SMS to your mobile number. (Prototype: use 123456.)')];
+      : [h('p', {}, res.mfaSetup.phone ? `We sent a code by SMS to ${res.mfaSetup.phone}.` : 'We sent a code by SMS to your mobile number.')];
 
     container.replaceChildren(
       h('p', { class: 'step-label' }, 'Step 2 of 2 · Second factor'),
@@ -229,8 +220,7 @@ export function registerView({ go }) {
         } finally {
           busy(verify, false, 'Confirm and open my dashboard');
         }
-      } }, codeField, verify),
-      LOCAL ? h('p', { class: 'muted' }, 'Local demo code: 123456.') : '');
+      } }, codeField, verify));
     container.querySelector('h1').focus();
   }
 

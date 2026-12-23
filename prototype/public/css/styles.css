@@ -180,7 +180,6 @@ body.show-grid .grid-overlay { display: block; }
 .auth-card-wide { max-width: 760px; }
 .auth-card form + p { margin-top: 16px; }
 .param-row + .param-row { padding-top: 16px; }
-.demo-card { max-width: 340px; background: var(--info-bg); box-shadow: none; }
 .step-label { font-size: .85rem; color: var(--primary); font-weight: 700; margin-bottom: 4px; }
 .plain-list { list-style: none; padding: 0; margin: 0 0 12px; }
 .plain-list li { margin-bottom: 6px; font-size: .92rem; }
