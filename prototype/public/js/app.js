@@ -3,7 +3,7 @@
 
 import { api, session, onSessionExpired } from './api.js';
 import { h, clearBanners, showBanner } from './ui.js';
-import { icon } from './icons.js';
+import { icon, deltaMark, cardFacets } from './icons.js';
 import { loginView, mfaView, registerView } from './views-auth.js';
 import {
   dashboardView, depositView, withdrawView, transferView, openSavingsView, receiptView, historyView,
@@ -20,18 +20,21 @@ const ROUTES = {
   '#/withdraw': { view: withdrawView, access: ['CUSTOMER'], title: 'Withdraw money' },
   '#/open-savings': { view: openSavingsView, access: ['CUSTOMER'], title: 'Open a Savings account' },
   '#/receipt': { view: receiptView, access: ['CUSTOMER'], title: 'Receipt' },
-  '#/history': { view: historyView, access: ['CUSTOMER'], title: 'Transactions' },
+  '#/history': { view: historyView, access: ['CUSTOMER'], title: 'Transaction history' },
   '#/admin/users': { view: adminUsersView, access: ['ADMIN'], title: 'Customer accounts' },
   '#/admin/audit': { view: adminAuditView, access: ['ADMIN', 'AUDITOR'], title: 'Audit log' },
-  '#/admin/parameters': { view: adminParametersView, access: ['ADMIN'], title: 'System parameters' },
+  '#/admin/parameters': { view: adminParametersView, access: ['ADMIN'], title: 'Bank settings' },
 };
 
+// Side menu order. On phones the same links sit in a bar at the bottom, with Transfer in the middle.
 const NAV = {
-  CUSTOMER: [['#/dashboard', 'Home', 'home'], ['#/deposit', 'Deposit', 'deposit'], ['#/withdraw', 'Withdraw', 'withdraw'],
-    ['#/transfer', 'Transfer', 'transfer'], ['#/history', 'History', 'list']],
-  ADMIN: [['#/admin/users', 'Customers', 'users'], ['#/admin/audit', 'Audit log', 'shield'], ['#/admin/parameters', 'Limits', 'sliders']],
-  AUDITOR: [['#/admin/audit', 'Audit log', 'shield']],
+  CUSTOMER: [['#/dashboard', 'Home', 'home'], ['#/transfer', 'Transfer', 'transfer'], ['#/deposit', 'Deposit', 'deposit'],
+    ['#/withdraw', 'Withdraw', 'withdraw'], ['#/history', 'History', 'list']],
+  ADMIN: [['#/admin/users', 'Customers', 'users'], ['#/admin/audit', 'Audit log', 'audit'], ['#/admin/parameters', 'Bank settings', 'sliders']],
+  AUDITOR: [['#/admin/audit', 'Audit log', 'audit']],
 };
+const TABS = { CUSTOMER: ['#/dashboard', '#/deposit', '#/transfer', '#/withdraw', '#/history'] };
+const ROLE_NAMES = { CUSTOMER: 'Customer', ADMIN: 'Administrator', AUDITOR: 'Auditor' };
 
 const HOME = { CUSTOMER: '#/dashboard', ADMIN: '#/admin/users', AUDITOR: '#/admin/audit' };
 const homeFor = (user) => (user && HOME[user.role]) || '#/login';
@@ -45,19 +48,53 @@ function go(hash) {
   render();
 }
 
-function renderHeader(user, current) {
-  const header = document.getElementById('site-header');
-  const nav = user && NAV[user.role]
-    ? h('nav', { 'aria-label': 'Main' }, h('ul', { class: 'nav' }, NAV[user.role].map(([href, label, name]) =>
-      h('li', {}, h('a', { href, class: 'nav-link', 'aria-current': current === href ? 'page' : false }, icon(name), h('span', {}, label))))))
-    : null;
-  header.replaceChildren(h('div', { class: 'container header-inner' },
-    h('a', { href: homeFor(user), class: 'brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }, icon('shield', 22)), 'SecureBank'),
-    nav,
-    h('div', { class: 'user-box' },
-      themeButton(),
-      user ? [h('span', { class: 'user-name' }, user.fullName, user.role === 'CUSTOMER' ? null : h('span', { class: 'role-tag' }, user.role)),
-        h('button', { type: 'button', class: 'btn-icon', 'aria-label': 'Log out', title: 'Log out', onclick: () => logout() }, icon('logout'))] : null)));
+const brand = (user) => h('a', { href: homeFor(user), class: 'brand' },
+  h('span', { class: 'brand-mark' }, deltaMark(26)), h('span', { class: 'brand-word' }, h('b', {}, 'Delta'), ' Bank'));
+
+const initials = (name) => name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
+
+const logoutButton = () => h('button', { type: 'button', class: 'btn-icon', 'aria-label': 'Log out', title: 'Log out', onclick: () => logout() }, icon('logout'));
+
+// Before login: a blue panel with the brand (left on laptops, on top on phones).
+function brandPanel() {
+  return h('div', { class: 'brand-panel' },
+    brand(null),
+    h('p', { class: 'brand-tagline' }, 'Your accounts, transfers and spending, in one calm blue place.'),
+    h('div', { class: 'brand-card', 'aria-hidden': 'true' }, cardFacets(),
+      h('span', { class: 'card-chip' }), h('span', { class: 'brand-card-mark' }, deltaMark(40)),
+      h('span', { class: 'brand-card-name' }, 'Delta Bank')));
+}
+
+function renderChrome(user, current) {
+  const side = document.getElementById('side');
+  const top = document.getElementById('site-header');
+  const signedIn = Boolean(user && session.token);
+  document.body.classList.toggle('signed-in', signedIn);
+  document.body.classList.toggle('signed-out', !signedIn);
+  if (!signedIn) {
+    side.replaceChildren(brandPanel());
+    top.replaceChildren(h('div', { class: 'topbar-inner' }, themeButton()));
+    return;
+  }
+  const links = NAV[user.role] || [];
+  const link = ([href, label, name], cls) => h('a', { href, class: cls, 'aria-current': current === href ? 'page' : false },
+    h('span', { class: 'link-icon' }, icon(name, 22)), h('span', { class: 'link-text' }, label));
+  const tabOrder = TABS[user.role] ? TABS[user.role].map((href) => links.find((l) => l[0] === href)) : links;
+
+  side.replaceChildren(
+    brand(user),
+    h('nav', { class: 'side-nav', 'aria-label': 'Main' }, h('ul', {}, links.map((l) => h('li', {}, link(l, 'side-link'))))),
+    h('div', { class: 'side-foot' },
+      themeButton({ row: true }),
+      h('div', { class: 'who' },
+        h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(user.fullName)),
+        h('span', { class: 'who-text' }, h('b', {}, user.fullName), h('span', {}, ROLE_NAMES[user.role] || user.role)),
+        logoutButton())));
+
+  top.replaceChildren(
+    h('div', { class: 'topbar-inner' }, brand(user), h('div', { class: 'top-actions' }, themeButton(), logoutButton())),
+    h('nav', { class: 'tabbar', 'aria-label': 'Main' }, h('ul', {}, tabOrder.map((l) =>
+      h('li', {}, link(l, `tab${l[0] === '#/transfer' ? ' tab-main' : ''}`))))));
 }
 
 // ---------- Light and dark mode (only this choice is saved in the browser) ----------
@@ -68,20 +105,26 @@ try {
   if (saved === 'dark' || saved === 'light') document.documentElement.dataset.theme = saved;
 } catch { /* storage can be blocked: follow the system setting */ }
 
-function themeButton() {
-  const button = h('button', { type: 'button', class: 'btn-icon', onclick: () => {
+// row: a wide button with its label written out (side menu); otherwise a round icon button.
+function themeButton({ row = false } = {}) {
+  const button = h('button', { type: 'button', class: row ? 'theme-row' : 'btn-icon', onclick: () => {
     const next = isDark() ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
     try { localStorage.setItem('theme', next); } catch { /* not saved, still works now */ }
-    paint();
+    document.querySelectorAll('[data-theme-button]').forEach((b) => b.paint());
   } });
-  const paint = () => {
+  button.dataset.themeButton = '';
+  button.paint = () => {
     const label = isDark() ? 'Use light mode' : 'Use dark mode';
-    button.replaceChildren(icon(isDark() ? 'sun' : 'moon'));
-    button.setAttribute('aria-label', label);
-    button.title = label;
+    if (row) {
+      button.replaceChildren(icon(isDark() ? 'sun' : 'moon', 22), h('span', {}, isDark() ? 'Light mode' : 'Dark mode'));
+    } else {
+      button.replaceChildren(icon(isDark() ? 'sun' : 'moon'));
+      button.setAttribute('aria-label', label);
+      button.title = label;
+    }
   };
-  paint();
+  button.paint();
   return button;
 }
 
@@ -99,8 +142,9 @@ function render() {
   if (route.access === 'public' && user && session.token) { go(homeFor(user)); return; }
   if (hash !== location.hash) history.replaceState(null, '', hash);
 
-  document.title = `${route.title} · SecureBank`;
-  renderHeader(user, hash);
+  document.title = `${route.title} | Delta Bank`;
+  renderChrome(user, hash);
+  window.scrollTo(0, 0);
   const main = document.getElementById('main');
   const page = route.view({ go, registerTimer });
   if (location.hash !== hash) return; // the view redirected (for example no pending 2FA step)

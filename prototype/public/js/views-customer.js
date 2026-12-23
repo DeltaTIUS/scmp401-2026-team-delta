@@ -3,10 +3,10 @@
 
 import { api, session } from './api.js';
 import {
-  h, field, money, dateTime, dayStart, dayEnd, formatAccountNumber, shortId, TYPE_LABELS,
+  h, field, money, bigMoney, dateTime, dayStart, dayEnd, formatAccountNumber, shortId, TYPE_LABELS, FAILURE_TEXT,
   showBanner, showError, clearBanners, openModal, statusBadge,
 } from './ui.js';
-import { icon, TYPE_ICONS } from './icons.js';
+import { icon, TYPE_ICONS, cardFacets } from './icons.js';
 import { balanceChart, insightBars } from './charts.js';
 import { balanceSeries, monthSummary, cents } from './insights.js';
 
@@ -14,7 +14,8 @@ const SAVINGS_MIN = 100; // B_min, SR-2.3
 let lastReceipt = null;  // shown on #/receipt after a money movement
 
 const typeName = (a) => (a.type === 'CURRENT' ? 'Current' : 'Savings');
-const accountLabel = (a) => `${typeName(a)} · ${formatAccountNumber(a.accountNumber)}`;
+const accountLabel = (a) => `${typeName(a)} ${formatAccountNumber(a.accountNumber)}`;
+const accountOption = (a) => h('option', { value: a.accountId }, `${accountLabel(a)}, ${money(a.balance)}`);
 const ignoreExpired = (err) => { if (err.code !== 'ERR_SESSION_EXPIRED') showError(err); };
 
 // One Idempotency-Key per confirmed movement. If the answer never arrived, the same
@@ -45,19 +46,21 @@ function quickAmounts(input, amounts) {
     h('button', { type: 'button', class: 'chip', onclick: () => { input.value = n.toFixed(2); input.dispatchEvent(new Event('input')); } }, `$${n}`)));
 }
 
-function pageHeader(title, subtitle) {
+function pageHeader(title, subtitle, iconName = null) {
   return h('header', { class: 'page-header' },
-    h('h1', { id: 'page-title', tabindex: '-1' }, title),
-    subtitle ? h('p', { class: 'muted' }, subtitle) : null);
+    iconName ? h('span', { class: 'icon-tile' }, icon(iconName, 24)) : null,
+    h('div', {},
+      h('h1', { id: 'page-title', tabindex: '-1' }, title),
+      subtitle ? h('p', { class: 'muted' }, subtitle) : null));
 }
 
 function frozenBanner(accounts) {
   const user = session.user;
   if ((user && user.status === 'FROZEN') || accounts.some((a) => a.status === 'FROZEN')) {
     return h('div', { class: 'banner banner-warning', role: 'status' },
-      h('span', { class: 'banner-icon', 'aria-hidden': 'true' }, '⚠'),
-      h('p', { class: 'banner-text' }, h('strong', { class: 'banner-code' }, 'ACCOUNT FROZEN'),
-        ' You can see your balances, but transfers are blocked. Please contact the bank.'));
+      h('span', { class: 'banner-icon' }, icon('lock', 22)),
+      h('p', { class: 'banner-text' }, h('strong', {}, 'Your account is frozen.'),
+        ' You can see your balances, but money cannot move. Please contact the bank.'));
   }
   return null;
 }
@@ -66,26 +69,28 @@ function frozenBanner(accounts) {
 function accountCard(a) {
   const overdrawn = a.balance < 0;
   const rows = a.type === 'CURRENT'
-    ? [['Available', money(a.available)], ['Overdraft limit', money(a.overdraftLimit)]]
-    : [['Available', money(a.available)], ['Minimum balance', money(SAVINGS_MIN)]];
+    ? [['Available', money(a.available)], ['Overdraft', money(a.overdraftLimit)]]
+    : [['Available', money(Math.max(0, a.available))], ['Keeps at least', money(SAVINGS_MIN)]];
   return h('article', { class: `account-card account-${a.type.toLowerCase()}`, id: `card-${a.accountId}`, 'aria-labelledby': `acc-${a.accountId}` },
+    cardFacets(),
     h('div', { class: 'account-top' },
       h('h2', { id: `acc-${a.accountId}` }, `${typeName(a)} account`),
-      a.status === 'ACTIVE' ? icon(a.type === 'CURRENT' ? 'transfer' : 'savings', 22) : statusBadge(a.status)),
+      a.status !== 'ACTIVE' ? statusBadge(a.status)
+        : a.type === 'CURRENT' ? h('span', { class: 'card-chip', 'aria-hidden': 'true' }) : icon('savings', 24)),
     h('p', { class: 'balance', dataset: { balance: String(a.balance) } },
-      money(a.balance), overdrawn ? h('span', { class: 'tag' }, 'In overdraft') : null),
+      h('span', { class: 'balance-value' }, bigMoney(a.balance)), overdrawn ? h('span', { class: 'tag' }, 'In overdraft') : null),
     h('p', { class: 'account-number' }, h('span', { class: 'sr-only' }, 'Account number '), formatAccountNumber(a.accountNumber)),
     h('dl', { class: 'card-facts' }, rows.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))));
 }
 
 function openSavingsCard() {
   return h('a', { class: 'account-card account-empty', href: '#/open-savings' },
-    h('span', { class: 'round' }, icon('savings', 24)),
+    h('span', { class: 'icon-tile' }, icon('plus', 24)),
     h('strong', {}, 'Open a Savings account'),
     h('span', { class: 'muted small' }, `Start with ${money(SAVINGS_MIN)} or more`));
 }
 
-const signOf = (t) => (t.direction === 'OUT' ? '− ' : t.direction === 'IN' ? '+ ' : '');
+const signOf = (t) => (t.direction === 'OUT' ? '−' : t.direction === 'IN' ? '+' : '');
 const toneOf = (t) => (t.status === 'FAILED' ? 'failed' : t.direction === 'OUT' ? 'debit' : t.direction === 'IN' ? 'credit' : '');
 
 function otherSide(t) {
@@ -98,15 +103,16 @@ function otherSide(t) {
 function transactionList(items, { showId = false } = {}) {
   if (!items.length) return h('p', { class: 'muted empty' }, showId ? 'No transactions match.' : 'No transactions yet. Make a deposit to get started.');
   return h('ul', { class: 'tx-list' }, items.map((t) => h('li', { class: 'tx' },
-    h('span', { class: `round round-${toneOf(t) || 'own'}` }, icon(TYPE_ICONS[t.type])),
+    h('span', { class: `tx-icon tx-icon-${toneOf(t) || 'own'}` }, icon(TYPE_ICONS[t.type])),
     h('div', { class: 'tx-main' },
       h('span', { class: 'tx-title' }, t.type === 'TRANSFER_EXTERNAL' && t.direction === 'IN' ? 'Transfer received' : TYPE_LABELS[t.type] || t.type),
-      h('span', { class: 'muted small' }, otherSide(t)),
-      showId ? h('span', { class: 'muted small' }, 'ID ', h('code', { title: t.transactionId }, shortId(t.transactionId))) : null),
+      h('span', { class: 'muted small tx-sub' }, otherSide(t)),
+      showId ? h('span', { class: 'muted small tx-id' }, 'ID ', h('code', { title: t.transactionId }, shortId(t.transactionId))) : null),
     h('div', { class: 'tx-side' },
       h('span', { class: `tx-amount ${toneOf(t)}` }, signOf(t), money(t.amount)),
-      h('span', { class: 'muted small' }, dateTime(t.createdAt)),
-      t.status === 'COMPLETED' ? null : h('span', {}, statusBadge(t.status), t.failureCode ? h('span', { class: 'note' }, t.failureCode) : null)))));
+      h('span', { class: 'muted small tx-date' }, dateTime(t.createdAt)),
+      t.status === 'COMPLETED' ? null : h('span', { class: 'tx-status' }, statusBadge(t.status),
+        t.failureCode ? h('span', { class: 'note', title: t.failureCode }, FAILURE_TEXT[t.failureCode] || t.failureCode) : null)))));
 }
 
 // ---------- Dashboard ----------
@@ -121,12 +127,13 @@ async function historySince(from) {
 
 export function dashboardView({ registerTimer }) {
   const skeleton = (cls) => h('div', { class: `skeleton ${cls}`, 'aria-hidden': 'true' });
-  const total = h('p', { class: 'hero-total' }, '…');
+  const total = h('span', { class: 'hero-amount' }, '…');
+  const count = h('span', { class: 'hero-count' });
   const cards = h('div', { class: 'account-row', 'aria-busy': 'true' }, skeleton('skeleton-card'), skeleton('skeleton-card'));
   const recent = h('div', {}, skeleton('skeleton-line'), skeleton('skeleton-line'), skeleton('skeleton-line'));
   const chartSlot = h('div', {}, skeleton('skeleton-chart'));
   const insightSlot = h('div', {}, skeleton('skeleton-chart'));
-  const frozenSlot = h('div');
+  const frozenSlot = h('div', { class: 'dash-frozen' });
   const updated = h('p', { class: 'muted small' });
   let lastSeen = null;
 
@@ -144,6 +151,7 @@ export function dashboardView({ registerTimer }) {
       const before = new Map([...cards.querySelectorAll('[data-balance]')].map((el) => [el.closest('article').id, el.dataset.balance]));
       const sum = accounts.reduce((s, a) => s + cents(a.balance), 0) / 100;
       total.textContent = money(sum);
+      count.textContent = ` in ${accounts.length} account${accounts.length === 1 ? '' : 's'}`;
       cards.replaceChildren(...accounts.map(accountCard), ...(accounts.some((a) => a.type === 'SAVINGS') ? [] : [openSavingsCard()]));
       cards.setAttribute('aria-busy', 'false');
       // Live update: briefly highlight a balance that changed since the last refresh.
@@ -167,25 +175,31 @@ export function dashboardView({ registerTimer }) {
   load();
   registerTimer(setInterval(load, 30000)); // live balances while the page is open (each refresh is an audited balance inquiry)
 
-  const action = (href, name, label) => h('a', { class: 'quick', href }, h('span', { class: 'round' }, icon(name, 22)), label);
+  const action = (href, name, label, soft = false) => h('a', { class: 'quick', href },
+    h('span', { class: `tile${soft ? ' tile-soft' : ''}` }, icon(name, 24)), h('span', {}, label));
   const user = session.user;
-  return h('div', { class: 'stack-lg' },
-    frozenSlot,
-    h('section', { class: 'hero' },
-      h('div', {},
-        h('h1', { id: 'page-title', tabindex: '-1' }, `Hello, ${user.fullName.split(' ')[0]}`),
-        h('p', { class: 'hero-label' }, 'Total balance'), total, updated),
-      h('nav', { class: 'quick-row', 'aria-label': 'Quick actions' },
-        action('#/deposit', 'deposit', 'Deposit'), action('#/withdraw', 'withdraw', 'Withdraw'),
-        action('#/transfer', 'transfer', 'Transfer'), action('#/history', 'list', 'History'))),
-    cards,
-    h('div', { class: 'dash-grid' },
-      h('section', { class: 'card', 'aria-labelledby': 'chart-title' },
-        h('h2', { id: 'chart-title' }, 'Balance, last 30 days'), chartSlot),
-      h('section', { class: 'card', 'aria-labelledby': 'insight-title' },
-        h('h2', { id: 'insight-title' }, `Spending in ${new Date().toLocaleDateString('en-GB', { month: 'long' })}`), insightSlot)),
-    h('section', { class: 'card', 'aria-labelledby': 'recent-title' },
-      h('div', { class: 'card-head' }, h('h2', { id: 'recent-title' }, 'Recent transactions'), h('a', { href: '#/history' }, 'See all')), recent));
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  return h('div', {}, frozenSlot, h('div', { class: 'dash' },
+    h('section', { class: 'dash-hero', 'aria-labelledby': 'page-title' },
+      h('div', { class: 'hero-text' },
+        h('h1', { id: 'page-title', tabindex: '-1' }, `${greeting}, ${user.fullName.split(' ')[0]}`),
+        h('p', { class: 'hero-total' }, h('span', { class: 'sr-only' }, 'Total balance '), total, count),
+        updated),
+      h('a', { class: 'btn btn-primary hero-cta', href: '#/transfer' }, icon('transfer'), 'New transfer')),
+    h('div', { class: 'dash-cards' }, cards),
+    h('section', { class: 'card dash-quick', 'aria-labelledby': 'quick-title' },
+      h('h2', { id: 'quick-title' }, 'Quick actions'),
+      h('p', { class: 'muted small quick-hint' }, 'Move money in, out or between accounts.'),
+      h('nav', { class: 'quick-row', 'aria-labelledby': 'quick-title' },
+        action('#/transfer', 'transfer', 'Transfer'), action('#/deposit', 'deposit', 'Deposit'),
+        action('#/withdraw', 'withdraw', 'Withdraw'), action('#/history', 'list', 'History', true))),
+    h('section', { class: 'card dash-chart', 'aria-labelledby': 'chart-title' },
+      h('h2', { id: 'chart-title' }, 'Balance, last 30 days'), chartSlot),
+    h('section', { class: 'card dash-month', 'aria-labelledby': 'insight-title' },
+      h('h2', { id: 'insight-title' }, `Spending in ${new Date().toLocaleDateString('en-GB', { month: 'long' })}`), insightSlot),
+    h('section', { class: 'card dash-recent', 'aria-labelledby': 'recent-title' },
+      h('div', { class: 'card-head' }, h('h2', { id: 'recent-title' }, 'Latest transactions'), h('a', { href: '#/history' }, 'See all')), recent)));
 }
 
 // ---------- Deposit and Withdraw ----------
@@ -195,9 +209,9 @@ function cashView({ go }, kind) {
 
   api.myAccounts().then((accounts) => {
     if (!accounts.length) { slot.replaceChildren(h('p', {}, 'You have no accounts yet.')); return; }
-    const select = h('select', { class: 'input' }, accounts.map((a) => h('option', { value: a.accountId }, `${accountLabel(a)} · ${money(a.balance)}`)));
+    const select = h('select', { class: 'input' }, accounts.map(accountOption));
     const amount = amountInput();
-    const amountField = field({ label: 'Amount (USD)', input: amount });
+    const amountField = field({ label: 'Amount (USD)', input: amount, lead: '$' });
     const preview = h('p', { class: 'preview', 'aria-live': 'polite' });
     const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, deposit ? 'Review deposit' : 'Review withdrawal');
     const account = () => accounts.find((a) => a.accountId === select.value);
@@ -234,13 +248,13 @@ function cashView({ go }, kind) {
         onFunds: (message) => insufficientFundsModal(a, Number(value), message),
       });
     } },
-    field({ label: deposit ? 'Deposit into' : 'Withdraw from', input: select }), amountField,
-    quickAmounts(amount, [20, 50, 100, 200]), preview, submit,
-    h('a', { class: 'btn btn-secondary btn-block', href: '#/dashboard' }, 'Cancel')));
+    field({ label: deposit ? 'Deposit into' : 'Withdraw from', input: select, lead: deposit ? 'deposit' : 'withdraw' }), amountField,
+    quickAmounts(amount, [20, 50, 100, 200]), preview,
+    h('div', { class: 'form-actions' }, submit, h('a', { class: 'btn btn-secondary btn-block', href: '#/dashboard' }, 'Cancel'))));
   }).catch(ignoreExpired);
 
   return h('div', { class: 'stack-lg narrow' },
-    pageHeader(deposit ? 'Deposit money' : 'Withdraw money', deposit ? 'Add demo money to one of your accounts.' : 'Take money out of one of your accounts.'), slot);
+    pageHeader(deposit ? 'Deposit money' : 'Withdraw money', deposit ? 'Add money to one of your accounts.' : 'Take money out of one of your accounts.', kind), slot);
 }
 export const depositView = (ctx) => cashView(ctx, 'deposit');
 export const withdrawView = (ctx) => cashView(ctx, 'withdraw');
@@ -294,7 +308,7 @@ export function openSavingsView({ go }) {
       return;
     }
     const amount = amountInput();
-    const amountField = field({ label: 'First deposit (USD)', input: amount, hint: `Moved from your Current account. Between ${money(SAVINGS_MIN)} and ${money(src.balance)}.` });
+    const amountField = field({ label: 'First deposit (USD)', input: amount, lead: '$', hint: `Moved from your Current account. Between ${money(SAVINGS_MIN)} and ${money(src.balance)}.` });
     slot.replaceChildren(frozenBanner(accounts) || '', h('form', { class: 'card stack form-card', novalidate: true, onsubmit: async (e) => {
       e.preventDefault();
       clearBanners();
@@ -312,15 +326,16 @@ export function openSavingsView({ go }) {
         onDone: () => { go('#/dashboard'); showBanner('success', 'Your Savings account is open.'); },
       });
     } }, amountField, quickAmounts(amount, [100, 200, 500]),
-    h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Review'),
-    h('a', { class: 'btn btn-secondary btn-block', href: '#/dashboard' }, 'Cancel')));
+    h('div', { class: 'form-actions' },
+      h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Review'),
+      h('a', { class: 'btn btn-secondary btn-block', href: '#/dashboard' }, 'Cancel'))));
   }).catch(ignoreExpired);
-  return h('div', { class: 'stack-lg narrow' }, pageHeader('Open a Savings account', `Earn interest. Keep at least ${money(SAVINGS_MIN)} in it.`), slot);
+  return h('div', { class: 'stack-lg narrow' }, pageHeader('Open a Savings account', `Earn interest. Keep at least ${money(SAVINGS_MIN)} in it.`, 'savings'), slot);
 }
 
 // ---------- Transfer ----------
 export function transferView({ go }) {
-  const wrapper = h('div', { class: 'stack-lg narrow-md' }, pageHeader('Transfer money', 'Move money between your accounts or to another SecureBank customer.'));
+  const wrapper = h('div', { class: 'stack-lg narrow-md' }, pageHeader('Transfer money', 'Move money between your accounts or to another Delta Bank customer.', 'transfer'));
   const formSlot = h('div', {}, h('p', { class: 'muted' }, 'Loading accounts…'));
   wrapper.append(formSlot);
 
@@ -330,8 +345,7 @@ export function transferView({ go }) {
   }).catch((err) => { if (err.code !== 'ERR_SESSION_EXPIRED') showError(err); });
 
   function buildForm(accounts) {
-    const option = (a) => h('option', { value: a.accountId },
-      `${a.type === 'CURRENT' ? 'Current' : 'Savings'} · ${formatAccountNumber(a.accountNumber)} · balance ${money(a.balance)}`);
+    const option = accountOption;
     const from = h('select', { class: 'input', required: true }, accounts.map(option));
     const ownTarget = h('select', { class: 'input' });
     const external = h('input', { type: 'text', inputmode: 'numeric', maxlength: '10', class: 'input', placeholder: '10-digit account number', autocomplete: 'off' });
@@ -342,12 +356,13 @@ export function transferView({ go }) {
     const toOther = h('input', { type: 'radio', name: 'to-kind', id: 'to-other', value: 'other', checked: accounts.length < 2 });
     if (accounts.length < 2) toOwn.disabled = true;
 
-    const fromField = field({ label: 'From account', input: from });
-    const ownField = field({ label: 'To my account', input: ownTarget });
-    const externalField = field({ label: 'Recipient account number', input: external, hint: 'Another SecureBank customer. Transfers to other banks are not available.' });
-    const amountField = field({ label: 'Amount (USD)', input: amount, hint: 'Up to 2 decimals.' });
-    const noteField = field({ label: 'Reference (optional)', input: note });
+    const fromField = field({ label: 'From account', input: from, lead: 'withdraw' });
+    const ownField = field({ label: 'To my account', input: ownTarget, lead: 'deposit' });
+    const externalField = field({ label: 'Recipient account number', input: external, lead: 'user', hint: 'The 10-digit number of another Delta Bank customer.' });
+    const amountField = field({ label: 'Amount (USD)', input: amount, lead: '$', hint: 'Up to 2 decimals.' });
+    const noteField = field({ label: 'Reference (optional)', input: note, hint: 'Shown on the receipt, for example Rent for December.' });
     const availability = h('p', { class: 'availability', 'aria-live': 'polite' });
+    const after = h('p', { class: 'after-line', 'aria-live': 'polite' });
 
     function sourceAccount() { return accounts.find((a) => a.accountId === from.value); }
     function refresh() {
@@ -362,6 +377,16 @@ export function transferView({ go }) {
     }
     [from, toOwn, toOther].forEach((el) => el.addEventListener('change', refresh));
     refresh();
+    // Shows what the source account will hold after the transfer, as the amount is typed.
+    function showAfter() {
+      const value = parseAmount(amount);
+      const src = sourceAccount();
+      if (!value) { after.replaceChildren(); return; }
+      const left = (cents(src.balance) - cents(value)) / 100;
+      after.replaceChildren(h('span', {}, `${typeName(src)} after transfer`), h('strong', { class: left < 0 ? 'negative' : '' }, money(left)));
+    }
+    [from, amount].forEach((el) => el.addEventListener('input', showAfter));
+    from.addEventListener('change', showAfter);
 
     const submit = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Review transfer');
 
@@ -400,7 +425,7 @@ export function transferView({ go }) {
       }
 
       const overdraft = src.type === 'CURRENT' && newBalance < 0;
-      const to = target.type ? accountLabel(target) : `Customer account · ${formatAccountNumber(target.accountNumber)}`;
+      const to = target.type ? accountLabel(target) : `Customer account ${formatAccountNumber(target.accountNumber)}`;
       const reference = note.value.trim() || undefined;
       await confirmMovement({
         go,
@@ -421,18 +446,20 @@ export function transferView({ go }) {
       });
     }
 
-    const form = h('form', { class: 'card grid grid-form', novalidate: true, onsubmit: onSubmit },
-      h('div', { class: 'col-12' }, fromField, availability),
-      h('fieldset', { class: 'fieldset col-12' },
+    const form = h('form', { class: 'card form-card grid grid-form', novalidate: true, onsubmit: onSubmit },
+      h('fieldset', { class: 'segmented col-12' },
         h('legend', {}, 'Send to'),
-        h('div', { class: 'radio-row' },
-          h('div', { class: 'radio' }, toOwn, h('label', { for: 'to-own' }, 'My other account')),
-          h('div', { class: 'radio' }, toOther, h('label', { for: 'to-other' }, 'Another SecureBank customer')),
+        h('div', { class: 'seg' },
+          toOwn, h('label', { for: 'to-own' }, 'My other account'),
+          toOther, h('label', { for: 'to-other' }, 'Another customer'),
           // Inter-bank transfers need a payment network: future scope (CR-1).
-          h('div', { class: 'radio' }, h('input', { type: 'radio', name: 'to-kind', id: 'to-bank', value: 'bank', disabled: true }), h('label', { for: 'to-bank' }, 'Another bank (not available yet)')))),
+          h('input', { type: 'radio', name: 'to-kind', id: 'to-bank', value: 'bank', disabled: true }),
+          h('label', { for: 'to-bank' }, 'Another bank', h('small', {}, 'Not available yet')))),
+      h('div', { class: 'col-12' }, fromField, availability),
       h('div', { class: 'col-12' }, ownField, externalField),
       h('div', { class: 'col-6' }, amountField, quickAmounts(amount, [20, 50, 100])),
       h('div', { class: 'col-6' }, noteField),
+      h('div', { class: 'col-12' }, after),
       h('div', { class: 'col-12 actions' }, submit, h('a', { class: 'btn btn-secondary', href: '#/dashboard' }, 'Cancel')));
     return form;
   }
@@ -486,12 +513,12 @@ export function receiptView({ go }) {
       h('p', { class: 'success-amount' }, money(r.amount)),
       h('p', { class: 'muted' }, 'Your balances are updated.')),
     h('article', { class: 'card receipt', 'aria-labelledby': 'receipt-title' },
-      h('h2', { id: 'receipt-title' }, 'Receipt'),
+      h('div', { class: 'receipt-head' }, h('h2', { id: 'receipt-title' }, 'Receipt'), h('span', { class: 'receipt-brand' }, 'Delta Bank')),
       h('dl', { class: 'facts facts-lg' }, rows.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]))),
     h('div', { class: 'actions no-print' },
       h('a', { class: 'btn btn-primary', href: '#/dashboard' }, 'Back to dashboard'),
       h('a', { class: 'btn btn-secondary', href: again[0] }, again[1]),
-      h('button', { type: 'button', class: 'btn btn-secondary', onclick: () => window.print() }, 'Print receipt')));
+      h('button', { type: 'button', class: 'btn btn-secondary', onclick: () => window.print() }, icon('print'), 'Print receipt')));
 }
 
 // ---------- History / audit view ----------
@@ -506,7 +533,7 @@ export function historyView() {
   let page = 1;
 
   api.myAccounts().then((accounts) => accountSel.append(...accounts.map((a) =>
-    h('option', { value: a.accountId }, `${a.type === 'CURRENT' ? 'Current' : 'Savings'} · ${formatAccountNumber(a.accountNumber)}`)))).catch(() => {});
+    h('option', { value: a.accountId }, accountLabel(a))))).catch(() => {});
 
   async function load() {
     try {
@@ -516,9 +543,9 @@ export function historyView() {
         transactionList(res.items, { showId: true }));
       const pages = Math.max(1, Math.ceil(res.total / res.size));
       pager.replaceChildren(
-        h('button', { type: 'button', class: 'btn btn-secondary', disabled: page <= 1, onclick: () => { page -= 1; load(); } }, 'Previous'),
-        h('span', {}, `Page ${page} of ${pages}`),
-        h('button', { type: 'button', class: 'btn btn-secondary', disabled: page >= pages, onclick: () => { page += 1; load(); } }, 'Next'));
+        h('button', { type: 'button', class: 'btn btn-secondary btn-sm', disabled: page <= 1, onclick: () => { page -= 1; load(); } }, icon('back', 18), 'Previous'),
+        h('span', { class: 'pager-text' }, `Page ${page} of ${pages}`),
+        h('button', { type: 'button', class: 'btn btn-secondary btn-sm', disabled: page >= pages, onclick: () => { page += 1; load(); } }, 'Next', icon('next', 18)));
     } catch (err) {
       if (err.code !== 'ERR_SESSION_EXPIRED') showError(err);
     }
@@ -535,6 +562,6 @@ export function historyView() {
   load();
 
   return h('div', { class: 'stack-lg' },
-    pageHeader('Transactions', 'Every deposit, withdrawal and transfer on your accounts, including rejected attempts.'),
+    pageHeader('Transaction history', 'Every deposit, withdrawal and transfer on your accounts, including refused attempts.', 'list'),
     filters, h('section', { class: 'card' }, results, pager));
 }
