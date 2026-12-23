@@ -2,6 +2,10 @@
 
 import { api, session } from './api.js';
 import { h, field, showBanner, showError, clearBanners } from './ui.js';
+import { qrImage } from './qr.js';
+
+// The demo logins are only for the copy that runs on your own computer. The live site never shows them.
+const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
 
 const PASSWORD_RULES = [
   [/.{8,}/, 'At least 8 characters'],
@@ -66,7 +70,7 @@ export function loginView({ go }) {
       h('h1', { id: 'page-title', tabindex: '-1' }, 'Log in to SecureBank'),
       form,
       h('p', { class: 'muted center' }, 'New customer? ', h('a', { href: '#/register' }, 'Create an account'))),
-    h('aside', { class: 'card demo-card', 'aria-label': 'Demo accounts' },
+    LOCAL && h('aside', { class: 'card demo-card', 'aria-label': 'Demo accounts' },
       h('h2', {}, 'Prototype demo logins'),
       h('ul', { class: 'plain-list' },
         h('li', {}, h('code', {}, 'sara@demo.bank'), ' / ', h('code', {}, 'Demo@1234'), ' · customer'),
@@ -121,7 +125,7 @@ export function mfaView({ go }) {
       h('h1', { id: 'page-title', tabindex: '-1' }, 'Two-factor verification'),
       h('p', {}, 'Signed in as ', h('strong', {}, pending.email), '. No account data is shown until the code is verified.'),
       form,
-      h('p', { class: 'muted' }, 'Prototype: the test code is ', h('code', {}, '123456'), '. You have 3 tries; the code expires after 5 minutes.'),
+      h('p', { class: 'muted' }, 'You have 3 tries.', LOCAL ? ' Local demo code: 123456.' : ''),
       h('p', { class: 'center' }, h('a', { href: '#/login', onclick: () => session.clear() }, 'Cancel and start again'))));
 }
 
@@ -137,7 +141,7 @@ export function registerView({ go }) {
   const fields = {
     fullName: field({ label: 'Full name', input: fullName }),
     email: field({ label: 'Email (this is your User ID)', input: email }),
-    phone: field({ label: 'Mobile phone', input: phone, hint: 'International format, used for SMS codes.' }),
+    phone: field({ label: 'Mobile phone', input: phone, hint: 'International format.' }),
     password: field({ label: 'Password', input: password }),
     confirm: field({ label: 'Confirm password', input: confirm }),
   };
@@ -151,13 +155,6 @@ export function registerView({ go }) {
       ruleItems[i].setAttribute('aria-label', `${PASSWORD_RULES[i][1]}: ${met ? 'done' : 'not yet'}`);
     });
   });
-
-  const methodTotp = h('input', { type: 'radio', name: 'mfa', value: 'TOTP', id: 'mfa-totp', checked: true });
-  const methodSms = h('input', { type: 'radio', name: 'mfa', value: 'SMS', id: 'mfa-sms' });
-  const methods = h('fieldset', { class: 'fieldset' },
-    h('legend', {}, 'Second factor'),
-    h('div', { class: 'radio' }, methodTotp, h('label', { for: 'mfa-totp' }, 'Authenticator app (TOTP), recommended')),
-    h('div', { class: 'radio' }, methodSms, h('label', { for: 'mfa-sms' }, 'SMS code to my phone')));
 
   const submit = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Create account');
 
@@ -182,7 +179,7 @@ export function registerView({ go }) {
     try {
       const res = await api.register({
         fullName: fullName.value.trim(), email: email.value.trim(), phone: phone.value.trim(),
-        password: password.value, mfaMethod: methodSms.checked ? 'SMS' : 'TOTP',
+        password: password.value, mfaMethod: 'TOTP',
       });
       showEnrollment(res);
     } catch (err) {
@@ -196,7 +193,6 @@ export function registerView({ go }) {
   h('div', { class: 'col-6' }, fields.phone),
   h('div', { class: 'col-6' }, fields.password, ruleList),
   h('div', { class: 'col-6' }, fields.confirm),
-  h('div', { class: 'col-12' }, methods),
   h('div', { class: 'col-12' }, submit));
 
   function showEnrollment(res) {
@@ -205,10 +201,10 @@ export function registerView({ go }) {
     const verify = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Confirm and open my dashboard');
     const secret = res.mfaSetup.secret ?? new URLSearchParams((res.mfaSetup.otpauthUri || '').split('?')[1] || '').get('secret') ?? '';
     const setup = res.mfaSetup.method === 'TOTP' && secret
-      ? [h('p', {}, 'Add this key to your authenticator app (Google Authenticator, Microsoft Authenticator…):'),
+      ? [h('p', {}, 'Open Google Authenticator or Microsoft Authenticator and scan this code:'), qrImage(res.mfaSetup.otpauthUri),
+        h('p', { class: 'muted small' }, 'Cannot scan it? Type this key into the app instead:'),
         h('p', { class: 'secret', 'aria-label': `Secret key ${secret.split('').join(' ')}` },
-          secret.match(/.{1,4}/g).join(' ')),
-        h('details', {}, h('summary', {}, 'Show the setup link (otpauth URI)'), h('code', { class: 'uri' }, res.mfaSetup.otpauthUri))]
+          secret.match(/.{1,4}/g).join(' '))]
       : [h('p', {}, res.mfaSetup.phone ? `We sent a code by SMS to ${res.mfaSetup.phone}.` : 'We sent a code by SMS to your mobile number. (Prototype: use 123456.)')];
 
     container.replaceChildren(
@@ -234,7 +230,7 @@ export function registerView({ go }) {
           busy(verify, false, 'Confirm and open my dashboard');
         }
       } }, codeField, verify),
-      h('p', { class: 'muted' }, 'Prototype: the test code is ', h('code', {}, '123456'), '.'));
+      LOCAL ? h('p', { class: 'muted' }, 'Local demo code: 123456.') : '');
     container.querySelector('h1').focus();
   }
 
