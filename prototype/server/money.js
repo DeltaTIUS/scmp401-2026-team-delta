@@ -293,7 +293,8 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
   });
 
   // Open a Savings account. Body: { type: "SAVINGS", fromAccountId, amount }.
-  // The opening amount (at least the Savings minimum, $100) moves from the
+  // The opening amount (at least the Savings minimum, $100, and no more than
+  // the Current balance, so no overdraft) moves from the
   // customer's Current account in the same transaction: account + money +
   // ledger row + audit row are saved together or not at all.
   api.post('/accounts', auth, requireRole('CUSTOMER'), async (req, res) => {
@@ -332,8 +333,11 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
         if (existing.length) {
           throw new ApiError(409, 'ERR_SAVINGS_EXISTS', 'You already have a Savings account.');
         }
-        const err = rules.checkDebit(src, amount, minCents);
-        if (err) throw new ApiError(400, err.code, err.message);
+        // Savings start with the customer's own money, never with the overdraft.
+        if (amount > src.balance) {
+          throw new ApiError(400, 'ERR_INSUFFICIENT_FUNDS',
+            'A Savings account opens with your own money, not the overdraft.');
+        }
 
         const accountNumber = await newAccountNumber(client);
         const { rows: created } = await client.query(

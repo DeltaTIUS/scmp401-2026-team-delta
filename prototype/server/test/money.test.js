@@ -266,6 +266,11 @@ test.describe('money routes on PostgreSQL', { skip }, () => {
     assert.equal(low.status, 400);
     assert.equal(low.body.error.code, 'ERR_INVALID_AMOUNT');
 
+    // $150 in Current: $150.01 would need the overdraft, which is not allowed here.
+    const over = await post('/accounts', u.user_id, { type: 'SAVINGS', fromAccountId: cur.account_id, amount: 150.01 });
+    assert.equal(over.status, 400);
+    assert.equal(over.body.error.code, 'ERR_INSUFFICIENT_FUNDS');
+
     const [a, b] = await Promise.all([
       post('/accounts', u.user_id, { type: 'SAVINGS', fromAccountId: cur.account_id, amount: 120 }),
       post('/accounts', u.user_id, { type: 'SAVINGS', fromAccountId: cur.account_id, amount: 120 }),
