@@ -115,11 +115,12 @@ test.describe('money routes on PostgreSQL', { skip }, () => {
       if (!roles.includes(req.user.role)) throw new ApiError(403, 'ERR_FORBIDDEN', 'no');
       next();
     };
+    // Same as audit() in app.js: amount comes in cents.
     const audit = (client, { req, actor = null, type, accountId = null, txId = null, amount = null,
       result = 'SUCCESS', details = null }) => client.query(
       `INSERT INTO audit.audit_logs (event_id, occurred_at, actor_user_id, event_type, account_id,
          transaction_id, amount, result, ip_address, details)
-       VALUES (gen_random_uuid(), now(), $1, $2, $3, $4, $5, $6, $7, $8)`,
+       VALUES (gen_random_uuid(), now(), $1, $2, $3, $4, $5::numeric / 100, $6, $7, $8)`,
       [actor, type, accountId, txId, amount, result, req?.ip?.replace(/^::ffff:/, '') ?? null, details]);
     const param = async (key) => (await pool.query(
       'SELECT param_value FROM config.system_parameters WHERE param_key = $1', [key])).rows[0].param_value;

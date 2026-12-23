@@ -10,8 +10,9 @@
 // records the FAILED attempt, so failed transfers still show in the ledger
 // and the audit log (same flow as docs/database/sql/transfer.sql).
 //
-// All money is whole cents in JavaScript. PostgreSQL returns DECIMAL as text,
-// so we convert text <-> cents exactly and never use floating point sums.
+// All money is whole cents in JavaScript. Balances are read as ::text and
+// converted to cents exactly, so this works with or without a pg type parser
+// for NUMERIC. audit() gets amounts in cents.
 
 const crypto = require('node:crypto');
 const rules = require('./rules');
@@ -82,7 +83,9 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
   // can never deadlock) and returns them by id, with cents.
   async function lockAccounts(client, ids) {
     const { rows } = await client.query(
-      `SELECT * FROM account.accounts WHERE account_id = ANY($1::uuid[])
+      `SELECT account_id, account_number, user_id, account_type, currency, status,
+         balance::text AS balance, overdraft_limit::text AS overdraft_limit
+       FROM account.accounts WHERE account_id = ANY($1::uuid[])
        ORDER BY account_id FOR UPDATE`, [ids]);
     return new Map(rows.map((r) => [r.account_id, accountFromRow(r)]));
   }
@@ -198,12 +201,12 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
         });
         // Audit row in the same transaction: both are saved or neither.
         await audit(client, { req: p.req, actor: user.user_id, type, accountId: (src ?? dst).account_id,
-          txId: tx.transaction_id, amount: centsToDb(amount), result: 'SUCCESS' });
+          txId: tx.transaction_id, amount, result: 'SUCCESS' });
 
         // Receipt: balances after, only for the caller's own accounts.
         const ownIds = [src, dst].filter((a) => a && a.user_id === user.user_id).map((a) => a.account_id);
         const { rows: after } = await client.query(
-          `SELECT account_id, account_number, balance FROM account.accounts
+          `SELECT account_id, account_number, balance::text AS balance FROM account.accounts
            WHERE account_id = ANY($1::uuid[])`, [ownIds]);
         const byId = new Map(after.map((a) => [a.account_id, a]));
         return {
@@ -250,7 +253,7 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
           txId = tx.transaction_id;
         }
         await audit(client, { req: p.req, actor: p.userId, type: `${p.kind}_FAILED`,
-          accountId: (ctx.src ?? ctx.dst)?.account_id ?? null, txId, amount: centsToDb(p.amount),
+          accountId: (ctx.src ?? ctx.dst)?.account_id ?? null, txId, amount: p.amount,
           result: 'FAILURE', details: err.code });
       });
     } catch (e) {
@@ -342,7 +345,9 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
         const accountNumber = await newAccountNumber(client);
         const { rows: created } = await client.query(
           `INSERT INTO account.accounts (account_number, user_id, account_type, currency, balance, overdraft_limit)
-           VALUES ($1, $2, 'SAVINGS', $3, $4::numeric, 0) RETURNING *`,
+           VALUES ($1, $2, 'SAVINGS', $3, $4::numeric, 0)
+           RETURNING account_id, account_number, user_id, account_type, currency, status,
+             balance::text AS balance, overdraft_limit::text AS overdraft_limit`,
           [accountNumber, user.user_id, src.currency, centsToDb(amount)]);
         const savings = accountFromRow(created[0]);
         await addToBalance(client, src.account_id, -amount);
@@ -351,7 +356,7 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
           status: 'COMPLETED', requestId, userId: user.user_id,
         });
         await audit(client, { req, actor: user.user_id, type: 'ACCOUNT_OPENED', accountId: savings.account_id,
-          txId: tx.transaction_id, amount: centsToDb(amount), result: 'SUCCESS', details: 'SAVINGS' });
+          txId: tx.transaction_id, amount, result: 'SUCCESS', details: 'SAVINGS' });
         return accountView(savings, minCents);
       });
       res.status(201).json(view);

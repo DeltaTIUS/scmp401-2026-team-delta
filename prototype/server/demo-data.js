@@ -90,7 +90,7 @@ function buildDemoHistory(now = new Date(), finals = FINAL_BALANCES) {
 // Accounts are found through the demo users' emails, so the seed can use any IDs.
 async function seedDemoHistory(client, { now = new Date() } = {}) {
   const { rows } = await client.query(
-    `SELECT u.user_id, u.email, a.account_id, a.account_type, a.balance
+    `SELECT u.user_id, u.email, a.account_id, a.account_type, a.balance::text AS balance
      FROM auth.users u JOIN account.accounts a ON a.user_id = u.user_id
      WHERE u.email IN ('sara@demo.bank', 'omar@demo.bank') AND a.status <> 'CLOSED'`);
   const accounts = {};
