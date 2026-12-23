@@ -29,6 +29,13 @@ CREATE TABLE IF NOT EXISTS auth.revoked_tokens (
     token_id    UUID        NOT NULL PRIMARY KEY,
     expires_at  TIMESTAMPTZ NOT NULL
 );
+-- Requests per client IP and minute for login, register and the code check (429 above the limit).
+CREATE TABLE IF NOT EXISTS auth.rate_limits (
+    bucket       VARCHAR(80) NOT NULL,
+    window_start TIMESTAMPTZ NOT NULL,
+    hits         INTEGER     NOT NULL DEFAULT 1,
+    PRIMARY KEY (bucket, window_start)
+);
 -- Wrong one-time codes per MFA token: the third cancels the login (contract 5.5).
 CREATE TABLE IF NOT EXISTS auth.mfa_attempts (
     token_id    UUID        NOT NULL PRIMARY KEY,

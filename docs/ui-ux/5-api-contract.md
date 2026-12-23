@@ -21,7 +21,7 @@ This section is the contract between the web front end and the back end. Both si
 
 | Method | Path | Role | Purpose | Success | Errors |
 |---|---|---|---|---|---|
-| POST | `/auth/register` | public | Register a customer, start MFA enrollment (CR-2) | 201 | 400, 409 |
+| POST | `/auth/register` | public | Register a customer, start MFA enrollment (CR-2) | 201 | 400, 409, 429 |
 | POST | `/auth/mfa/enroll/verify` | public | Confirm the first code, finish registration | 200 | 400, 401 |
 | POST | `/auth/login` | public | Email and password, first factor (SR-1.1, SR-1.2) | 200 | 400, 401, 403, 429 |
 | POST | `/auth/mfa/verify` | public (needs `mfaToken`) | One-time code, second factor (SR-1.3); opens the session | 200 | 400, 401, 429 |

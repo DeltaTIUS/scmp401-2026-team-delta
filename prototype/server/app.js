@@ -26,6 +26,11 @@ const PHONE_RE = /^\+?[0-9]{7,15}$/;
 const STRONG_PASSWORD_RE = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,72}$/;
 const TX_TYPES = ['DEPOSIT', 'WITHDRAWAL', 'TRANSFER_INTERNAL', 'TRANSFER_EXTERNAL', 'INTEREST'];
 
+// Requests per client IP per minute (contract 5.2: 429 ERR_RATE_LIMITED). Counted in
+// the database, so all server instances share the count. The lockout after wrong
+// passwords (MAX_FAILED_LOGINS) protects each account on top of this.
+const RATE_LIMITS = { login: 20, mfa: 20, register: 5 };
+
 const PARAM_RULES = {
   OVERDRAFT_LIMIT_DEFAULT: { min: 0, max: 500 },
   SAVINGS_MIN_BALANCE: { min: 100, max: 100000 }, // DB CHECK keeps Savings >= 100.00
@@ -69,6 +74,7 @@ function createApp({
   // Local development and tests only: a fixed code that also passes the second factor.
   // Ignored on Vercel, so the live site always needs a real authenticator code.
   devCode = process.env.VERCEL ? undefined : process.env.MFA_DEV_CODE,
+  rateLimits = RATE_LIMITS,
 } = {}) {
   if (!pool) throw new Error('createApp needs a PostgreSQL pool.');
   if (!jwtSecret && process.env.VERCEL) throw new Error('JWT_SECRET is not set.');
@@ -101,6 +107,16 @@ function createApp({
   function clientIp(req) {
     const ip = req && req.ip;
     return ip && net.isIP(ip.replace(/^::ffff:/, '')) ? ip : null;
+  }
+
+  async function rateLimit(req, action) {
+    const limit = rateLimits[action];
+    if (!limit) return;
+    const { hits } = await one(`INSERT INTO auth.rate_limits (bucket, window_start, hits)
+      VALUES ($1, date_trunc('minute', now()), 1) ON CONFLICT (bucket, window_start)
+      DO UPDATE SET hits = auth.rate_limits.hits + 1 RETURNING hits`, [`${action}:${clientIp(req) ?? 'unknown'}`]);
+    if (Math.random() < 0.02) await pool.query("DELETE FROM auth.rate_limits WHERE window_start < now() - interval '1 hour'");
+    if (hits > limit) throw new ApiError(429, 'ERR_RATE_LIMITED', 'Too many requests. Please try again in a minute.');
   }
 
   // Logged-out and used-up tokens (a serverless host has no shared memory).
@@ -215,6 +231,7 @@ function createApp({
   const api = express.Router();
 
   api.post('/auth/register', async (req, res) => {
+    await rateLimit(req, 'register');
     const { fullName, email, phone, password, mfaMethod = 'TOTP' } = req.body ?? {};
     if (typeof fullName !== 'string' || !fullName.trim() || fullName.length > 100
       || typeof email !== 'string' || !EMAIL_RE.test(email) || email.length > 254
@@ -259,6 +276,7 @@ function createApp({
   });
 
   api.post('/auth/mfa/enroll/verify', async (req, res) => {
+    await rateLimit(req, 'mfa');
     const { mfaToken, code } = req.body ?? {};
     const claims = await readStageToken(mfaToken, 'enroll');
     const user = await getUser(claims.sub);
@@ -276,6 +294,7 @@ function createApp({
   });
 
   api.post('/auth/login', async (req, res) => {
+    await rateLimit(req, 'login');
     const { email, password } = req.body ?? {};
     if (typeof email !== 'string' || typeof password !== 'string') {
       throw new ApiError(400, 'ERR_VALIDATION', 'Email and password are required.');
@@ -311,6 +330,7 @@ function createApp({
   });
 
   api.post('/auth/mfa/verify', async (req, res) => {
+    await rateLimit(req, 'mfa');
     const { mfaToken, code } = req.body ?? {};
     const claims = await readStageToken(mfaToken, 'mfa');
     const user = await getUser(claims.sub);
@@ -531,6 +551,7 @@ function createApp({
       console.error(err);
       e = new ApiError(500, 'ERR_INTERNAL', 'Something went wrong. Please try again.');
     }
+    if (e.status === 429) res.set('Retry-After', '60');
     res.status(e.status).json({ error: { code: e.code, message: e.message, requestId: req.requestId } });
   });
 

@@ -198,3 +198,15 @@ test('the demo users have about 30 days of history for the chart', async () => {
   const days = (Date.now() - oldest.getTime()) / 86400000;
   assert.ok(days > 25 && days < 32, `oldest row is ${days.toFixed(1)} days old`);
 });
+
+// Last in this file: it fills the login count for this minute.
+test('above the limit of logins per minute from one IP: 429, counted across instances', async () => {
+  const limited = await start({ devCode: undefined, rateLimits: { login: 3 } });
+  const tryLogin = (call) => call('POST', '/auth/login', { body: { email: 'nobody@test.bank', password: 'x' } });
+  let res;
+  for (let i = 0; i < 4; i += 1) res = await tryLogin(other); // default limit (20): still a normal 401
+  assert.equal(res.status, 401);
+  res = await tryLogin(limited); // the other instance's 4 logins count here too
+  assert.equal(res.status, 429);
+  assert.equal(res.body.error.code, 'ERR_RATE_LIMITED');
+});
