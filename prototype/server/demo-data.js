@@ -89,6 +89,13 @@ function buildDemoHistory(now = new Date(), finals = FINAL_BALANCES) {
 // Inserts the history. client has query(text, params) -> { rows }.
 // Accounts are found through the demo users' emails, so the seed can use any IDs.
 async function seedDemoHistory(client, { now = new Date() } = {}) {
+  // Already seeded: stop here. The opening deposits are worked out from
+  // today's balances, so running the maths again after real payments would
+  // give wrong (even negative) numbers.
+  const done = await client.query('SELECT 1 FROM ledger.transactions WHERE request_id = $1',
+    [fixedUuid('open-saraCurrent')]);
+  if (done.rows.length) return 0;
+
   const { rows } = await client.query(
     `SELECT u.user_id, u.email, a.account_id, a.account_type, a.balance::text AS balance
      FROM auth.users u JOIN account.accounts a ON a.user_id = u.user_id
