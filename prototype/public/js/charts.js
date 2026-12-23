@@ -40,7 +40,7 @@ export function balanceChart(series) {
 
   function draw() {
     const W = Math.max(280, holder.clientWidth || 640);
-    const H = 220;
+    const H = W < 480 ? 220 : 280;
     const pad = { l: 56, r: 12, t: 12, b: 28 };
     const values = series.map((s) => s.value);
     const ticks = niceTicks(Math.min(...values), Math.max(...values));
@@ -130,8 +130,8 @@ export function insightBars(summary) {
   const net = summary.in - summary.out;
   return h('div', {},
     h('div', { class: 'insight-totals' },
-      h('div', {}, h('span', { class: 'key key-in' }, 'Money in'), h('strong', {}, money(summary.in / 100))),
-      h('div', {}, h('span', { class: 'key key-out' }, 'Money out'), h('strong', {}, money(summary.out / 100)))),
+      h('div', { class: 'total-tile total-in' }, h('span', {}, 'Money in'), h('strong', {}, money(summary.in / 100))),
+      h('div', { class: 'total-tile total-out' }, h('span', {}, 'Money out'), h('strong', {}, money(summary.out / 100)))),
     h('ul', { class: 'bars' }, rows.map(([label, value, kind]) => h('li', { title: `${label}: ${money(value / 100)}` },
       h('div', { class: 'bar-text' }, h('span', {}, label), h('span', { class: 'bar-value' }, money(value / 100))),
       h('div', { class: 'bar-track', 'aria-hidden': 'true' }, value ? h('div', { class: `bar bar-${kind}`, style: `width:${Math.max(2, (value / max) * 100)}%` }) : null)))),
