@@ -24,13 +24,13 @@ This section is the contract between the web front end and the back end. Both si
 | POST | `/auth/register` | public | Register a customer, start MFA enrollment (CR-2) | 201 | 400, 409, 429 |
 | POST | `/auth/mfa/enroll/verify` | public | Confirm the first code, finish registration | 200 | 400, 401 |
 | POST | `/auth/login` | public | Email and password, first factor (SR-1.1, SR-1.2) | 200 | 400, 401, 403, 429 |
-| POST | `/auth/mfa/verify` | public (needs `mfaToken`) | One-time code, second factor (SR-1.3); opens the session | 200 | 400, 401, 429 |
+| POST | `/auth/mfa/verify` | public (needs `mfaToken`) | One-time code, second factor (SR-1.3); opens the session. Each code works once, then `401 ERR_CODE_USED` | 200 | 400, 401, 429 |
 | POST | `/auth/session` | public (needs the session cookie) | Continue the login after a page reload: `{sessionId}` | 200 | 401 |
 | POST | `/auth/logout` | any | End the session, with all its tokens and its cookie | 204 | 401 |
 | GET / PATCH | `/me` | any | Read the own profile, or change the name: `{fullName}` | 200 | 400, 401 |
-| POST | `/me/password` | any | Change the password: `{currentPassword, newPassword, code}`; the third wrong try ends the login | 204 | 400, 401, 429 |
+| POST | `/me/password` | any | Change the password: `{currentPassword, newPassword, code}`; the third wrong try ends the login, and a change logs out every other device | 204 | 400, 401, 429 |
 | GET | `/me/card` | CUSTOMER | The demo card of the Current account; its number and CVC are calculated, not stored | 200 | 401, 403, 404 |
-| GET | `/accounts/me` | CUSTOMER | Own accounts, balances and overdraft (UC-04) | 200 | 401, 403 |
+| GET | `/accounts/me` | CUSTOMER | Own accounts, balances, overdraft and what is left of the cash limit (UC-04) | 200 | 401, 403 |
 | POST | `/accounts` | CUSTOMER | Open the Savings account: `{type: "SAVINGS", fromAccountId, amount}`, at least $100.00 moved from the own Current balance (not the overdraft); one per customer | 201 | 400, 401, 403, 404, 409 |
 | POST | `/transfers` | CUSTOMER | Atomic internal or external transfer (CR-1) | 201 | 400, 401, 403, 404, 409, 500, 503 |
 | POST | `/transactions/deposit` | CUSTOMER | Deposit (UC-05, from M2) | 201 | 400, 401, 403, 404, 409, 500, 503 |

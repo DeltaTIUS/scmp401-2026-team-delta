@@ -21,6 +21,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const ACCOUNT_NUMBER_RE = /^[0-9]{10}$/;
 
 // '1200.00' or 1200 or '-35.5' -> cents (integer)
+const usd = (cents) => (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+
 function centsFromDb(value) {
   const text = String(value).trim();
   const m = /^(-)?(\d+)(?:\.(\d{1,2}))?$/.exec(text);
@@ -135,7 +137,7 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
     const left = Math.max(0, rules.DAILY_WITHDRAWAL_CENTS - centsFromDb(rows[0].taken));
     if (amount > left) {
       throw new ApiError(400, 'ERR_LIMIT_EXCEEDED',
-        `You can withdraw $${centsToDb(rules.DAILY_WITHDRAWAL_CENTS)} from one account in 24 hours. You have $${centsToDb(left)} left.`);
+        `You can withdraw ${usd(rules.DAILY_WITHDRAWAL_CENTS)} from one account in 24 hours. You have ${usd(left)} left.`);
     }
   }
 
@@ -274,7 +276,8 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
         }
         await audit(client, { req: p.req, actor: p.userId, type: `${p.kind}_FAILED`,
           accountId: (ctx.src ?? ctx.dst)?.account_id ?? null, txId, amount: p.amount,
-          result: 'FAILURE', details: err.code });
+          result: 'FAILURE',
+          details: p.otherBank ? `BANK:${p.otherBank.bank}:${p.otherBank.accountNumber}:${err.code}` : err.code });
       });
     } catch (e) {
       // Never hide the real error from the customer because logging failed.

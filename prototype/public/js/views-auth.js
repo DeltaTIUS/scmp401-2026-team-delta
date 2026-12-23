@@ -128,7 +128,7 @@ export function mfaView({ go, registerTimer }) {
       session.start(res);
       go({ CUSTOMER: '#/dashboard', ADMIN: '#/admin/users', AUDITOR: '#/admin/audit' }[res.user.role] || '#/login');
     } catch (err) {
-      wrong += 1;
+      if (err.code !== 'ERR_CODE_USED') wrong += 1;
       if (wrong >= 3 || err.code === 'ERR_SESSION_EXPIRED' || err.code === 'ERR_UNAUTHORIZED') {
         session.clear();
         go('#/login');

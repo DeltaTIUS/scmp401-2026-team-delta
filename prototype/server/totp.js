@@ -58,12 +58,22 @@ function codeAt(secret, counter) {
 
 // Accepts the current code and the one from the step before or after, so a
 // phone clock that is a few seconds off still works.
-function verifyCode(secret, code, now = Date.now()) {
-  if (typeof code !== 'string' && typeof code !== 'number') return false;
+// Returns the 30-second step the code belongs to, or null when it is wrong.
+function matchingStep(secret, code, now = Date.now()) {
+  if (typeof code !== 'string' && typeof code !== 'number') return null;
   const text = String(code).trim();
-  if (!/^\d{6}$/.test(text)) return false;
+  if (!/^\d{6}$/.test(text)) return null;
   const counter = Math.floor(now / 1000 / STEP_SECONDS);
-  return [-1, 0, 1].some((d) => crypto.timingSafeEqual(Buffer.from(codeAt(secret, counter + d)), Buffer.from(text)));
+  const d = [-1, 0, 1].find((i) => crypto.timingSafeEqual(Buffer.from(codeAt(secret, counter + i)), Buffer.from(text)));
+  return d === undefined ? null : counter + d;
+}
+const verifyCode = (...args) => matchingStep(...args) !== null;
+
+// A fixed id for "this user's code of this step", stored once the code is used.
+// It is a version 8 (custom) UUID, so it can never equal a random session id.
+function usedCodeId(userId, step) {
+  const x = crypto.createHash('sha256').update(`totp-code:${userId}:${step}`).digest('hex');
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-8${x.slice(13, 16)}-a${x.slice(17, 20)}-${x.slice(20, 32)}`;
 }
 
 const currentCode = (secret, now = Date.now()) => codeAt(secret, Math.floor(now / 1000 / STEP_SECONDS));
@@ -95,4 +105,4 @@ function decryptSecret(stored, key = encryptionKey()) {
 
 const newSecret = () => crypto.randomBytes(20);
 
-module.exports = { verifyCode, currentCode, otpauthUri, encryptSecret, decryptSecret, newSecret, base32Encode, base32Decode };
+module.exports = { verifyCode, matchingStep, usedCodeId, currentCode, otpauthUri, encryptSecret, decryptSecret, newSecret, base32Encode, base32Decode };
