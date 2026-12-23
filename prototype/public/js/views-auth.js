@@ -2,6 +2,9 @@
 
 import { api, session } from './api.js';
 import { h, field, showBanner, showError, clearBanners } from './ui.js';
+import { icon, svg } from './icons.js';
+import { qrImage } from './qr.js';
+
 
 const PASSWORD_RULES = [
   [/.{8,}/, 'At least 8 characters'],
@@ -20,23 +23,55 @@ function busy(button, isBusy, label) {
 function codeInput() {
   return h('input', {
     type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '6', pattern: '[0-9]{6}',
-    required: true, class: 'input input-code',
+    required: true, class: 'input input-code', placeholder: '000000',
   });
+}
+
+// Two short bars that show where the person is in the two-step flow.
+function steps(current, name) {
+  return h('div', { class: 'steps' },
+    h('span', { class: 'steps-bar', 'aria-hidden': 'true' }, [1, 2].map((n) => h('i', { class: n <= current ? 'on' : '' }))),
+    h('span', { class: 'steps-text' }, `Step ${current} of 2: ${name}`));
+}
+
+function authCard(...children) {
+  return h('section', { class: 'auth-card', 'aria-labelledby': 'page-title' }, ...children);
+}
+
+// A ring that empties as the current authenticator code gets older (codes change every 30 seconds).
+function codeClock(registerTimer) {
+  const C = 2 * Math.PI * 15;
+  const arc = svg('circle', { cx: 18, cy: 18, r: 15, class: 'clock-arc', 'stroke-dasharray': C.toFixed(1), transform: 'rotate(-90 18 18)' });
+  const text = h('span', {});
+  const tick = () => {
+    const left = 30 - (Math.floor(Date.now() / 1000) % 30);
+    arc.setAttribute('stroke-dashoffset', (C * (1 - left / 30)).toFixed(1));
+    text.textContent = `The code in your app changes in ${left} second${left === 1 ? '' : 's'}. You have 3 tries.`;
+  };
+  tick();
+  if (registerTimer) registerTimer(setInterval(tick, 1000));
+  return h('div', { class: 'code-clock' },
+    svg('svg', { viewBox: '0 0 36 36', width: 36, height: 36, 'aria-hidden': 'true', focusable: 'false' },
+      svg('circle', { cx: 18, cy: 18, r: 15, class: 'clock-track' }), arc),
+    text);
 }
 
 // ---------- Log In ----------
 export function loginView({ go }) {
-  const email = h('input', { type: 'email', autocomplete: 'username', required: true, class: 'input' });
+  const email = h('input', { type: 'email', autocomplete: 'username', required: true, class: 'input', placeholder: 'you@example.com' });
   const password = h('input', { type: 'password', autocomplete: 'current-password', required: true, class: 'input' });
-  const toggle = h('button', { type: 'button', class: 'btn btn-link', 'aria-pressed': 'false',
+  const toggle = h('button', { type: 'button', class: 'input-button', 'aria-pressed': 'false', 'aria-label': 'Show password', title: 'Show password',
     onclick: () => {
       const show = password.type === 'password';
       password.type = show ? 'text' : 'password';
       toggle.setAttribute('aria-pressed', String(show));
-      toggle.textContent = show ? 'Hide password' : 'Show password';
-    } }, 'Show password');
-  const emailField = field({ label: 'Email (User ID)', input: email });
-  const passwordField = field({ label: 'Password', input: password });
+      const label = show ? 'Hide password' : 'Show password';
+      toggle.setAttribute('aria-label', label);
+      toggle.title = label;
+      toggle.replaceChildren(icon(show ? 'eye-off' : 'eye'));
+    } }, icon('eye'));
+  const emailField = field({ label: 'Email', input: email, lead: 'mail' });
+  const passwordField = field({ label: 'Password', input: password, lead: 'lock', trail: toggle });
   const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Continue');
 
   const form = h('form', { class: 'stack', novalidate: true, onsubmit: async (e) => {
@@ -58,31 +93,24 @@ export function loginView({ go }) {
     } finally {
       busy(submit, false, 'Continue');
     }
-  } }, emailField, passwordField, toggle, submit);
+  } }, emailField, passwordField, submit);
 
-  return h('div', { class: 'auth-layout' },
-    h('section', { class: 'card auth-card', 'aria-labelledby': 'page-title' },
-      h('p', { class: 'step-label' }, 'Step 1 of 2 · Password'),
-      h('h1', { id: 'page-title', tabindex: '-1' }, 'Log in to SecureBank'),
-      form,
-      h('p', { class: 'muted center' }, 'New customer? ', h('a', { href: '#/register' }, 'Create an account'))),
-    h('aside', { class: 'card demo-card', 'aria-label': 'Demo accounts' },
-      h('h2', {}, 'Prototype demo logins'),
-      h('ul', { class: 'plain-list' },
-        h('li', {}, h('code', {}, 'sara@demo.bank'), ' / ', h('code', {}, 'Demo@1234'), ' · customer'),
-        h('li', {}, h('code', {}, 'omar@demo.bank'), ' / ', h('code', {}, 'Demo@1234'), ' · customer'),
-        h('li', {}, h('code', {}, 'admin@demo.bank'), ' / ', h('code', {}, 'Admin@1234'), ' · admin')),
-      h('p', { class: 'muted' }, 'Test 2FA code: ', h('code', {}, '123456'), '. All data is fake.')));
+  return authCard(
+    steps(1, 'password'),
+    h('h1', { id: 'page-title', tabindex: '-1' }, 'Welcome back'),
+    h('p', { class: 'lead' }, 'Log in with your email and password. Next, we ask for the code from your authenticator app.'),
+    form,
+    h('p', { class: 'auth-switch' }, 'New to Delta Bank? ', h('a', { href: '#/register' }, 'Create an account')));
 }
 
 // ---------- 2FA prompt ----------
-export function mfaView({ go }) {
+export function mfaView({ go, registerTimer }) {
   const pending = session.pendingMfa;
   if (!pending) { go('#/login'); return h('div'); }
 
   const code = codeInput();
-  const codeField = field({ label: '6-digit verification code', input: code,
-    hint: pending.method === 'SMS' ? 'We sent a code to your registered phone.' : 'Open your authenticator app and enter the current code.' });
+  const codeField = field({ label: '6-digit code', input: code,
+    hint: pending.method === 'SMS' ? 'We sent a code to your registered phone.' : null });
   const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Verify and log in');
   let wrong = 0;
 
@@ -113,21 +141,22 @@ export function mfaView({ go }) {
     } finally {
       busy(submit, false, 'Verify and log in');
     }
-  } }, codeField, submit);
+  } }, codeField, pending.method === 'SMS' ? null : codeClock(registerTimer), submit);
 
-  return h('div', { class: 'auth-layout' },
-    h('section', { class: 'card auth-card', 'aria-labelledby': 'page-title' },
-      h('p', { class: 'step-label' }, 'Step 2 of 2 · Verification'),
-      h('h1', { id: 'page-title', tabindex: '-1' }, 'Two-factor verification'),
-      h('p', {}, 'Signed in as ', h('strong', {}, pending.email), '. No account data is shown until the code is verified.'),
-      form,
-      h('p', { class: 'muted' }, 'Prototype: the test code is ', h('code', {}, '123456'), '. You have 3 tries; the code expires after 5 minutes.'),
-      h('p', { class: 'center' }, h('a', { href: '#/login', onclick: () => session.clear() }, 'Cancel and start again'))));
+  return authCard(
+    steps(2, 'code'),
+    h('span', { class: 'icon-tile' }, icon('shield', 26)),
+    h('h1', { id: 'page-title', tabindex: '-1' }, 'Enter your code'),
+    h('p', { class: 'lead' }, 'Signed in as ', h('strong', {}, pending.email),
+      '. Open your authenticator app and type the current 6-digit code. Nothing from your accounts is shown before that.'),
+    form,
+    h('p', { class: 'auth-switch' }, h('a', { href: '#/login', onclick: () => session.clear() }, 'Cancel and start again')));
 }
 
 // ---------- Register + MFA enrollment ----------
 export function registerView({ go }) {
-  const container = h('section', { class: 'card auth-card auth-card-wide', 'aria-labelledby': 'page-title' });
+  const container = authCard();
+  container.classList.add('auth-card-wide');
 
   const fullName = h('input', { type: 'text', autocomplete: 'name', required: true, class: 'input' });
   const email = h('input', { type: 'email', autocomplete: 'email', required: true, class: 'input' });
@@ -135,14 +164,14 @@ export function registerView({ go }) {
   const password = h('input', { type: 'password', autocomplete: 'new-password', required: true, class: 'input' });
   const confirm = h('input', { type: 'password', autocomplete: 'new-password', required: true, class: 'input' });
   const fields = {
-    fullName: field({ label: 'Full name', input: fullName }),
-    email: field({ label: 'Email (this is your User ID)', input: email }),
-    phone: field({ label: 'Mobile phone', input: phone, hint: 'International format, used for SMS codes.' }),
-    password: field({ label: 'Password', input: password }),
-    confirm: field({ label: 'Confirm password', input: confirm }),
+    fullName: field({ label: 'Full name', input: fullName, lead: 'user' }),
+    email: field({ label: 'Email (this is your User ID)', input: email, lead: 'mail' }),
+    phone: field({ label: 'Mobile phone', input: phone, lead: 'phone', hint: 'International format.' }),
+    password: field({ label: 'Password', input: password, lead: 'lock' }),
+    confirm: field({ label: 'Confirm password', input: confirm, lead: 'lock' }),
   };
 
-  const ruleItems = PASSWORD_RULES.map(([, text]) => h('li', { class: 'rule' }, text));
+  const ruleItems = PASSWORD_RULES.map(([, text]) => h('li', { class: 'rule' }, h('span', { class: 'rule-mark' }, icon('check', 14)), text));
   const ruleList = h('ul', { class: 'rules', 'aria-label': 'Password rules' }, ruleItems);
   password.addEventListener('input', () => {
     PASSWORD_RULES.forEach(([re], i) => {
@@ -152,14 +181,7 @@ export function registerView({ go }) {
     });
   });
 
-  const methodTotp = h('input', { type: 'radio', name: 'mfa', value: 'TOTP', id: 'mfa-totp', checked: true });
-  const methodSms = h('input', { type: 'radio', name: 'mfa', value: 'SMS', id: 'mfa-sms' });
-  const methods = h('fieldset', { class: 'fieldset' },
-    h('legend', {}, 'Second factor'),
-    h('div', { class: 'radio' }, methodTotp, h('label', { for: 'mfa-totp' }, 'Authenticator app (TOTP), recommended')),
-    h('div', { class: 'radio' }, methodSms, h('label', { for: 'mfa-sms' }, 'SMS code to my phone')));
-
-  const submit = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Create account');
+  const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Create account');
 
   const form = h('form', { class: 'grid grid-form', novalidate: true, onsubmit: async (e) => {
     e.preventDefault();
@@ -182,7 +204,7 @@ export function registerView({ go }) {
     try {
       const res = await api.register({
         fullName: fullName.value.trim(), email: email.value.trim(), phone: phone.value.trim(),
-        password: password.value, mfaMethod: methodSms.checked ? 'SMS' : 'TOTP',
+        password: password.value, mfaMethod: 'TOTP',
       });
       showEnrollment(res);
     } catch (err) {
@@ -196,25 +218,28 @@ export function registerView({ go }) {
   h('div', { class: 'col-6' }, fields.phone),
   h('div', { class: 'col-6' }, fields.password, ruleList),
   h('div', { class: 'col-6' }, fields.confirm),
-  h('div', { class: 'col-12' }, methods),
   h('div', { class: 'col-12' }, submit));
 
   function showEnrollment(res) {
     const code = codeInput();
-    const codeField = field({ label: 'Enter the 6-digit code to confirm', input: code });
-    const verify = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Confirm and open my dashboard');
+    const codeField = field({ label: 'Type the 6-digit code from the app', input: code });
+    const verify = h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Confirm and open my dashboard');
     const secret = res.mfaSetup.secret ?? new URLSearchParams((res.mfaSetup.otpauthUri || '').split('?')[1] || '').get('secret') ?? '';
     const setup = res.mfaSetup.method === 'TOTP' && secret
-      ? [h('p', {}, 'Add this key to your authenticator app (Google Authenticator, Microsoft Authenticator…):'),
-        h('p', { class: 'secret', 'aria-label': `Secret key ${secret.split('').join(' ')}` },
-          secret.match(/.{1,4}/g).join(' ')),
-        h('details', {}, h('summary', {}, 'Show the setup link (otpauth URI)'), h('code', { class: 'uri' }, res.mfaSetup.otpauthUri))]
-      : [h('p', {}, res.mfaSetup.phone ? `We sent a code by SMS to ${res.mfaSetup.phone}.` : 'We sent a code by SMS to your mobile number. (Prototype: use 123456.)')];
+      ? h('div', { class: 'enroll' },
+        h('div', { class: 'enroll-qr' }, qrImage(res.mfaSetup.otpauthUri)),
+        h('div', { class: 'enroll-text' },
+          h('p', {}, 'Open Google Authenticator or Microsoft Authenticator and scan this code.'),
+          h('p', { class: 'muted small' }, 'Cannot scan it? Type this key into the app instead:'),
+          h('p', { class: 'secret', 'aria-label': `Secret key ${secret.split('').join(' ')}` },
+            secret.match(/.{1,4}/g).join(' '))))
+      : h('p', {}, res.mfaSetup.phone ? `We sent a code by SMS to ${res.mfaSetup.phone}.` : 'We sent a code by SMS to your mobile number.');
 
     container.replaceChildren(
-      h('p', { class: 'step-label' }, 'Step 2 of 2 · Second factor'),
-      h('h1', { id: 'page-title', tabindex: '-1' }, 'Set up two-factor verification'),
-      ...setup,
+      steps(2, 'authenticator app'),
+      h('h1', { id: 'page-title', tabindex: '-1' }, 'Set up your authenticator app'),
+      h('p', { class: 'lead' }, 'Every login asks for a code from this app, so only you can open your account.'),
+      setup,
       h('form', { class: 'stack', novalidate: true, onsubmit: async (e) => {
         e.preventDefault();
         clearBanners();
@@ -233,15 +258,15 @@ export function registerView({ go }) {
         } finally {
           busy(verify, false, 'Confirm and open my dashboard');
         }
-      } }, codeField, verify),
-      h('p', { class: 'muted' }, 'Prototype: the test code is ', h('code', {}, '123456'), '.'));
+      } }, codeField, verify));
     container.querySelector('h1').focus();
   }
 
   container.append(
-    h('p', { class: 'step-label' }, 'Step 1 of 2 · Your details'),
-    h('h1', { id: 'page-title', tabindex: '-1' }, 'Create your SecureBank account'),
+    steps(1, 'your details'),
+    h('h1', { id: 'page-title', tabindex: '-1' }, 'Create your Delta Bank account'),
+    h('p', { class: 'lead' }, 'It takes a minute. A Current account is opened for you straight away.'),
     form,
-    h('p', { class: 'muted' }, 'Already a customer? ', h('a', { href: '#/login' }, 'Log in')));
-  return h('div', { class: 'auth-layout auth-layout-single' }, container);
+    h('p', { class: 'auth-switch' }, 'Already a customer? ', h('a', { href: '#/login' }, 'Log in')));
+  return container;
 }

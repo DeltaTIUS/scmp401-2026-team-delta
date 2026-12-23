@@ -2,30 +2,30 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="SecureBank: Milestone 3 interactive prototype of the Secure Web-Based Banking System">
-  <title>SecureBank</title>
-  <link rel="icon" href="data:,">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="Delta Bank: secure web-based banking, demo data only">
+  <title>Delta Bank</title>
+  <meta name="theme-color" content="#1747E6">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/sora-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="css/styles.css">
   <script type="module" src="js/app.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
-  <div id="app">
-    <header id="site-header" class="site-header"></header>
-    <div class="container">
-      <div id="banner-region" class="banner-region" aria-live="assertive"></div>
-      <main id="main" tabindex="-1"></main>
-    </div>
-    <footer class="site-footer">
-      <div class="container">
-        <p>SecureBank prototype v1.0 · SCMP 401 Milestone 3 · Demo data only, no real money.</p>
+  <div id="app" class="app">
+    <aside id="side" class="side"></aside>
+    <div class="app-main">
+      <header id="site-header" class="topbar"></header>
+      <div class="page">
+        <div id="banner-region" class="banner-region" aria-live="assertive"></div>
+        <main id="main" tabindex="-1"></main>
       </div>
-    </footer>
+    </div>
   </div>
   <div class="grid-overlay" aria-hidden="true">
     <div class="container"><div class="grid"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div></div>
   </div>
-  <noscript>This prototype needs JavaScript enabled.</noscript>
+  <noscript>Delta Bank needs JavaScript enabled.</noscript>
 </body>
 </html>

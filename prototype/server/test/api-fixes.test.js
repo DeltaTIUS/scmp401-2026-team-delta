@@ -4,17 +4,28 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { createApp } = require('../app');
+const { freshDatabase, skipReason } = require('./db-helper');
+
+if (skipReason) {
+  test('API tests', { skip: skipReason }, () => {});
+  return;
+}
 
 let server;
 let base;
+let ctx;
 
 test.before(async () => {
-  server = createApp({ dbFile: ':memory:', jwtSecret: 'test-secret' }).app.listen(0);
+  ctx = await freshDatabase();
+  server = createApp({ pool: ctx.pool, jwtSecret: 'test-secret', mfaKey: ctx.mfaKey, devCode: '123456' }).app.listen(0);
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${server.address().port}/api/v1`;
 });
 
-test.after(() => server.close());
+test.after(async () => {
+  server.close();
+  await ctx.drop();
+});
 
 async function call(method, path, { token, body } = {}) {
   const res = await fetch(base + path, {

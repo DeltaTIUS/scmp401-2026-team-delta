@@ -40,6 +40,7 @@ async function request(method, path, { body, token, headers = {} } = {}) {
   try {
     res = await fetch(`/api/v1${path}`, {
       method,
+      cache: 'no-store', // a saved reply would bring back an old token and old balances
       headers: {
         Accept: 'application/json',
         ...(body !== undefined && { 'Content-Type': 'application/json' }),
@@ -82,6 +83,9 @@ export const api = {
 
   myAccounts: () => request('GET', '/accounts/me'),
   transfer: (body, idempotencyKey) => request('POST', '/transfers', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
+  deposit: (body, idempotencyKey) => request('POST', '/transactions/deposit', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
+  withdraw: (body, idempotencyKey) => request('POST', '/transactions/withdraw', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
+  openSavings: (body, idempotencyKey) => request('POST', '/accounts', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
   history: (filters) => request('GET', `/transactions/history${qs(zeroBased(filters))}`),
 
   adminUsers: (query) => request('GET', `/admin/users${qs({ query })}`),

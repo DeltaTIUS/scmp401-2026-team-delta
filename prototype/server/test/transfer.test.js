@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const rules = require('../rules');
 const { createApp } = require('../app');
+const { freshDatabase, skipReason } = require('./db-helper');
 
 // ---- Pure rule tests -------------------------------------------------------
 
@@ -29,21 +30,29 @@ test('Savings account must keep the $100 minimum', () => {
   assert.equal(rules.checkDebit(savings, 290001, 10000).code, 'ERR_INSUFFICIENT_FUNDS');
 });
 
-// ---- API tests against an in-memory database --------------------------------
+// ---- API tests against a fresh PostgreSQL database --------------------------
+
+if (skipReason) {
+  test('API tests', { skip: skipReason }, () => {});
+  return;
+}
 
 let server;
 let base;
-let db;
+let ctx;
 
 test.before(async () => {
-  const created = createApp({ dbFile: ':memory:', jwtSecret: 'test-secret' });
-  db = created.db;
-  server = created.app.listen(0);
+  ctx = await freshDatabase();
+  const { app } = createApp({ pool: ctx.pool, jwtSecret: 'test-secret', mfaKey: ctx.mfaKey, devCode: '123456' });
+  server = app.listen(0);
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${server.address().port}/api/v1`;
 });
 
-test.after(() => server.close());
+test.after(async () => {
+  server.close();
+  await ctx.drop();
+});
 
 async function call(method, path, { token, body, key } = {}) {
   const headers = { 'Content-Type': 'application/json' };
@@ -93,8 +102,9 @@ test('transfer over balance + overdraft fails and changes nothing', async () => 
   const after = await accountsOf(token);
   assert.equal(after.CURRENT.balance, 1200);
   assert.equal(after.SAVINGS.balance, 3000);
-  const failed = db.prepare('SELECT status, failure_code FROM transactions WHERE request_id = ?').get(key);
-  assert.deepEqual({ ...failed }, { status: 'FAILED', failure_code: 'ERR_INSUFFICIENT_FUNDS' });
+  const { rows: [failed] } = await ctx.pool.query(
+    'SELECT status, failure_code FROM ledger.transactions WHERE request_id = $1', [key]);
+  assert.deepEqual(failed, { status: 'FAILED', failure_code: 'ERR_INSUFFICIENT_FUNDS' });
 });
 
 test('internal transfer moves money atomically, retry with same key is rejected', async () => {
@@ -188,7 +198,7 @@ test('customers cannot use admin endpoints', async () => {
   assert.equal(res.body.error.code, 'ERR_FORBIDDEN');
 });
 
-test('ledger and audit log are append-only', () => {
-  assert.throws(() => db.prepare('DELETE FROM audit_logs').run(), /append-only/);
-  assert.throws(() => db.prepare("UPDATE transactions SET status = 'FAILED'").run(), /append-only/);
+test('ledger and audit log are append-only', async () => {
+  await assert.rejects(ctx.pool.query('DELETE FROM audit.audit_logs'), /append-only/);
+  await assert.rejects(ctx.pool.query("UPDATE ledger.transactions SET status = 'FAILED'"), /append-only/);
 });

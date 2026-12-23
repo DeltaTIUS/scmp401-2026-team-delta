@@ -2,6 +2,8 @@
 // All text is added as text nodes (never innerHTML), so data from the server
 // cannot inject HTML or scripts (XSS defence, M2 section 4.2).
 
+import { icon, ICON_NAMES } from './icons.js';
+
 export function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs || {})) {
@@ -21,6 +23,9 @@ export function h(tag, attrs = {}, ...children) {
 
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 export const money = (n) => usd.format(n);
+const plain = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// A big amount with a small dollar sign, for balances on the account cards.
+export const bigMoney = (n) => [n < 0 ? '−' : '', h('span', { class: 'cur' }, '$'), plain.format(Math.abs(n))];
 export const dateTime = (iso) => new Date(iso).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
 // A date field gives a local day without a time. The API filters on exact times,
 // so send the first and the last moment of that day.
@@ -37,6 +42,16 @@ export const TYPE_LABELS = {
   INTEREST: 'Interest',
 };
 
+// Failure codes in plain words for the transaction list.
+export const FAILURE_TEXT = {
+  ERR_INSUFFICIENT_FUNDS: 'Not enough money',
+  ERR_ACCOUNT_FROZEN: 'Account frozen',
+  ERR_INVALID_AMOUNT: 'Amount not allowed',
+  ERR_ACCOUNT_NOT_FOUND: 'Account not found',
+  ERR_SAME_ACCOUNT: 'Same account on both sides',
+  ERR_VALIDATION: 'Details not valid',
+};
+
 // ---------- Banners (role="alert" so screen readers announce them) ----------
 
 const bannerRegion = () => document.getElementById('banner-region');
@@ -47,11 +62,11 @@ export function clearBanners() {
 
 // kind: 'error' | 'warning' | 'success' | 'info'
 export function showBanner(kind, message, code = null) {
-  const icons = { error: '⛔', warning: '⚠', success: '✓', info: 'ℹ' };
+  const icons = { error: 'error', warning: 'alert', success: 'check', info: 'info' };
   const banner = h('div', { class: `banner banner-${kind}`, role: kind === 'error' ? 'alert' : 'status' },
-    h('span', { class: 'banner-icon', 'aria-hidden': 'true' }, icons[kind]),
-    h('p', { class: 'banner-text' }, code ? h('strong', { class: 'banner-code' }, code) : null, code ? ' ' : null, message),
-    h('button', { class: 'banner-close', type: 'button', 'aria-label': 'Dismiss message', onclick: () => banner.remove() }, '×'));
+    h('span', { class: 'banner-icon' }, icon(icons[kind], 22)),
+    h('p', { class: 'banner-text' }, message, code ? h('span', { class: 'banner-code' }, code) : null),
+    h('button', { class: 'banner-close', type: 'button', 'aria-label': 'Dismiss message', onclick: () => banner.remove() }, icon('cross', 18)));
   bannerRegion().replaceChildren(banner);
   return banner;
 }
@@ -62,14 +77,19 @@ export function showError(err) {
 
 // ---------- Form fields with labels, hints and inline errors ----------
 
+// lead: an icon name or a short text shown inside the box before the input; trail: a button after it.
 let fieldCounter = 0;
-export function field({ label, input, hint = null }) {
+export function field({ label, input, hint = null, lead = null, trail = null }) {
   const id = input.id || `f${++fieldCounter}`;
   input.id = id;
   const hintEl = hint ? h('p', { class: 'field-hint', id: `${id}-hint` }, hint) : null;
   const errorEl = h('p', { class: 'field-error', id: `${id}-error`, hidden: true });
   input.setAttribute('aria-describedby', [hintEl && hintEl.id, errorEl.id].filter(Boolean).join(' '));
-  const wrapper = h('div', { class: 'field' }, h('label', { for: id }, label), input, hintEl, errorEl);
+  const box = lead || trail
+    ? h('div', { class: 'input-wrap' },
+      lead ? h('span', { class: 'input-lead', 'aria-hidden': 'true' }, ICON_NAMES.has(lead) ? icon(lead, 20) : lead) : null, input, trail)
+    : input;
+  const wrapper = h('div', { class: 'field' }, h('label', { for: id }, label), box, hintEl, errorEl);
   wrapper.setError = (message) => {
     errorEl.textContent = message || '';
     errorEl.hidden = !message;
@@ -111,7 +131,7 @@ export function openModal({ title, body, tone = 'neutral', code = null, actions,
       },
     }, a.label));
 
-    const icons = { warning: '⚠', danger: '⚠', error: '⛔', neutral: 'ℹ' };
+    const icons = { warning: 'alert', danger: 'alert', error: 'error', neutral: 'info' };
     const dialog = h('div', {
       class: `modal modal-${tone}`,
       role: tone === 'neutral' ? 'dialog' : 'alertdialog',
@@ -120,7 +140,7 @@ export function openModal({ title, body, tone = 'neutral', code = null, actions,
       'aria-describedby': descId,
     },
     h('div', { class: 'modal-header' },
-      h('span', { class: 'modal-icon', 'aria-hidden': 'true' }, icons[tone]),
+      h('span', { class: 'modal-icon' }, icon(icons[tone], 24)),
       h('h2', { id: titleId }, title)),
     code ? h('p', { class: 'modal-code' }, h('strong', {}, code)) : null,
     h('div', { class: 'modal-body', id: descId }, body),
@@ -147,7 +167,9 @@ export function openModal({ title, body, tone = 'neutral', code = null, actions,
   });
 }
 
+export const sentenceCase = (word) => (word ? word.charAt(0) + word.slice(1).toLowerCase().replace(/_/g, ' ') : '');
+
 export function statusBadge(status) {
-  const kind = { ACTIVE: 'ok', COMPLETED: 'ok', SUCCESS: 'ok', FROZEN: 'bad', FAILED: 'bad', LOCKED: 'warn', PENDING: 'warn', CLOSED: 'muted' }[status] || 'muted';
-  return h('span', { class: `badge badge-${kind}` }, status);
+  const kind = { ACTIVE: 'ok', COMPLETED: 'ok', SUCCESS: 'ok', FROZEN: 'bad', FAILED: 'bad', FAILURE: 'bad', LOCKED: 'warn', PENDING: 'warn', CLOSED: 'muted' }[status] || 'muted';
+  return h('span', { class: `badge badge-${kind}` }, sentenceCase(status));
 }
