@@ -93,7 +93,7 @@ test.describe('money routes on PostgreSQL', { skip }, () => {
     await admin.query(`CREATE DATABASE ${dbName}`);
     const url = new URL(URL_);
     url.pathname = `/${dbName}`;
-    pool = new pg.Pool({ connectionString: url.toString(), max: 10 });
+    pool = new pg.Pool({ connectionString: url.toString(), max: 5 }); // same as the live pool
     const sql = (f) => fs.readFileSync(path.join(__dirname, '..', '..', '..', 'docs', 'database', 'sql', f), 'utf8');
     await pool.query(sql('schema.sql'));
     await pool.query('ALTER TABLE audit.audit_logs ADD COLUMN IF NOT EXISTS details VARCHAR(200)');
@@ -122,7 +122,8 @@ test.describe('money routes on PostgreSQL', { skip }, () => {
          transaction_id, amount, result, ip_address, details)
        VALUES (gen_random_uuid(), now(), $1, $2, $3, $4, $5::numeric / 100, $6, $7, $8)`,
       [actor, type, accountId, txId, amount, result, req?.ip?.replace(/^::ffff:/, '') ?? null, details]);
-    const param = async (key) => (await pool.query(
+    // Like app.js: runs on the given client, or takes a new pool connection.
+    const param = async (key, c = pool) => (await c.query(
       'SELECT param_value FROM config.system_parameters WHERE param_key = $1', [key])).rows[0].param_value;
 
     const app = express();
@@ -192,6 +193,15 @@ test.describe('money routes on PostgreSQL', { skip }, () => {
     }
     const results = await Promise.all(runs);
     assert.ok(results.every((r) => r.status === 201), JSON.stringify(results.map((r) => r.body)));
+  });
+
+  test('10 withdrawals at once on a pool of 5 connections all finish', { timeout: 15000 }, async () => {
+    const before = await balance(SARA_CUR);
+    const results = await Promise.all(Array.from({ length: 10 }, () =>
+      post('/transactions/withdraw', SARA, { accountId: SARA_CUR, amount: 1 })));
+    assert.ok(results.every((r) => r.status === 201), JSON.stringify(results.map((r) => r.body)));
+    assert.equal(await balance(SARA_CUR), before - 1000);
+    await post('/transactions/deposit', SARA, { accountId: SARA_CUR, amount: 10 });
   });
 
   test('the same Idempotency-Key twice moves money once', async () => {
@@ -299,6 +309,10 @@ test.describe('money routes on PostgreSQL', { skip }, () => {
     const again = await db.withTx((c) => seedDemoHistory(c));
     assert.equal(first, 28);
     assert.equal(again, 0);
+    // After real spending, a new start must not throw (it used to compute a negative opening deposit).
+    await pool.query(`UPDATE account.accounts SET balance = -400.00 WHERE account_id = $1`, [SARA_CUR]);
+    assert.equal(await db.withTx((c) => seedDemoHistory(c)), 0);
+    await pool.query(`UPDATE account.accounts SET balance = 1200.00 WHERE account_id = $1`, [SARA_CUR]);
     for (const id of [SARA_CUR, SARA_SAV, OMAR_CUR, OMAR_SAV]) {
       const { rows: [s] } = await pool.query(
         `SELECT coalesce(sum(CASE WHEN target_account_id = $1 THEN amount ELSE -amount END), 0) AS net

@@ -44,8 +44,12 @@ function accountFromRow(row) {
   return { ...row, balance: centsFromDb(row.balance), overdraft_limit: centsFromDb(row.overdraft_limit) };
 }
 
+// param(key, client) must run its query on the given client.
 function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiError }) {
-  const savingsMinCents = async () => rules.toCents(await param('SAVINGS_MIN_BALANCE'));
+  // Always read inside the open transaction, on its own connection. Asking the
+  // pool for a second connection while this one is held can hang every
+  // request once all connections are busy.
+  const savingsMinCents = async (client) => rules.toCents(await param('SAVINGS_MIN_BALANCE', client));
 
   const accountView = (a, minCents) => ({
     accountId: a.account_id,
@@ -187,7 +191,7 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
 
         // 4. The money rule of the source account type, on the locked balance.
         if (src) {
-          const err = rules.checkDebit(src, amount, await savingsMinCents());
+          const err = rules.checkDebit(src, amount, await savingsMinCents(client));
           if (err) throw new ApiError(400, err.code, err.message);
           await addToBalance(client, src.account_id, -amount);
         }
@@ -313,7 +317,7 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
       const view = await db.withTx(async (client) => {
         await client.query("SET LOCAL lock_timeout = '3s'");
         await assertNewRequest(client, requestId);
-        const minCents = await savingsMinCents();
+        const minCents = await savingsMinCents(client);
         if (amount < minCents) {
           throw new ApiError(400, 'ERR_INVALID_AMOUNT',
             `A Savings account opens with at least $${centsToDb(minCents)}.`);
