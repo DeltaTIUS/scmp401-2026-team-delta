@@ -202,6 +202,10 @@ test('the demo users have about 30 days of history for the chart', async () => {
 // Last in this file: it fills the login count for this minute.
 test('above the limit of logins per minute from one IP: 429, counted across instances', async () => {
   const limited = await start({ devCode: undefined, rateLimits: { login: 3 } });
+  // The count starts again every minute. Near the end of a minute, wait for the next one,
+  // so the five logins below fall in the same minute.
+  const second = new Date().getSeconds();
+  if (second >= 55) await new Promise((r) => setTimeout(r, (61 - second) * 1000));
   const tryLogin = (call) => call('POST', '/auth/login', { body: { email: 'nobody@test.bank', password: 'x' } });
   let res;
   for (let i = 0; i < 4; i += 1) res = await tryLogin(other); // default limit (20): still a normal 401
