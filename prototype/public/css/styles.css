@@ -432,6 +432,7 @@ textarea.input { min-height: 96px; resize: vertical; }
 .account-card .copy-button:hover { background: rgba(255, 255, 255, .2); color: #fff; }
 .account-card :focus-visible { outline-color: #fff; }
 .card-page, .settings-page { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: var(--gap); align-items: start; max-width: 920px; }
+.settings-page .facts { margin: 16px 0; }
 .bank-card { aspect-ratio: 1.586; max-width: 430px; width: 100%; }
 .bank-card-number { font-size: clamp(1.05rem, 5vw, 1.4rem); font-weight: 600; letter-spacing: .08em; font-variant-numeric: tabular-nums; white-space: nowrap; margin: auto 0 0; }
 .bank-card .card-facts { gap: 20px; }
