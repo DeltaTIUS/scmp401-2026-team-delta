@@ -254,9 +254,13 @@ function cashView({ go }, kind) {
       const a = account();
       const value = parseAmount(amount);
       if (!value) { amountField.setError(AMOUNT_ERROR); amount.focus(); return; }
-      if (!deposit && cents(value) > cents(a.available)) { await insufficientFundsModal(a, Number(value)); amount.focus(); return; }
-      if (!deposit && cents(value) > cents(a.cashLeft)) {
-        amountField.setError(`Over the cash limit. You can withdraw ${money(a.cashLeft)} from this account now.`);
+      if (!deposit && cents(value) > cents(most())) {
+        submit.disabled = true;
+        const err = await sendRefusal((key) => api.withdraw({ accountId: a.accountId, amount: value, onlyRefusal: true }, key));
+        submit.disabled = false;
+        if (err?.code === 'ERR_INSUFFICIENT_FUNDS') await insufficientFundsModal(a, Number(value), err.message);
+        else if (err?.code === 'ERR_LIMIT_EXCEEDED') amountField.setError(`Over the cash limit. ${err.message}`);
+        else if (err) ignoreExpired(err);
         amount.focus();
         return;
       }
@@ -285,6 +289,12 @@ function cashView({ go }, kind) {
 }
 export const depositView = (ctx) => cashView(ctx, 'deposit');
 export const withdrawView = (ctx) => cashView(ctx, 'withdraw');
+
+// An amount the page already knows is too much still goes to the server, so the refusal is saved in
+// the history and the audit log. onlyRefusal: the server never moves money for this request.
+async function sendRefusal(send) {
+  try { await send(crypto.randomUUID()); return null; } catch (err) { return err; }
+}
 
 // Confirmation window, the request itself and the error handling for every money movement.
 async function confirmMovement({ go, title, overdraft = false, intro, rows, confirmLabel, details, send, onFunds, onDone }) {
@@ -375,7 +385,7 @@ export function transferView({ go }) {
     const option = accountOption;
     const from = h('select', { class: 'input', required: true }, accounts.map(option));
     const ownTarget = h('select', { class: 'input' });
-    const external = h('input', { type: 'text', inputmode: 'numeric', maxlength: '10', class: 'input', placeholder: '10-digit account number', autocomplete: 'off' });
+    const external = h('input', { type: 'text', inputmode: 'numeric', maxlength: '20', class: 'input', placeholder: '10-digit account number', autocomplete: 'off' });
     const amount = amountInput();
     const note = h('input', { type: 'text', maxlength: '140', class: 'input', autocomplete: 'off' });
 
@@ -399,6 +409,7 @@ export function transferView({ go }) {
     const availability = h('p', { class: 'availability', 'aria-live': 'polite' });
     const after = h('p', { class: 'after-line', 'aria-live': 'polite' });
 
+    const recipient = () => external.value.replace(/[\s-]/g, ''); // numbers are shown with spaces, so accept them
     function sourceAccount() { return accounts.find((a) => a.accountId === from.value); }
     function refresh() {
       const src = sourceAccount();
@@ -434,11 +445,11 @@ export function transferView({ go }) {
       const value = parseAmount(amount);
       const errors = {
         amount: value ? '' : AMOUNT_ERROR,
-        external: toOther.checked && !/^\d{10}$/.test(external.value.trim()) ? 'Enter the 10-digit account number.' : '',
+        external: toOther.checked && !/^\d{10}$/.test(recipient()) ? 'Enter the 10-digit account number.' : '',
         bank: toBank.checked && !/^[A-Z0-9]{8,34}$/.test(cleanNumber()) ? 'Enter 8 to 34 letters and digits.' : '',
       };
-      if (!errors.external && toOther.checked && accounts.some((a) => a.accountNumber === external.value.trim())) {
-        errors.external = src.accountNumber === external.value.trim() ? 'You cannot transfer to the same account.' : '';
+      if (!errors.external && toOther.checked && accounts.some((a) => a.accountNumber === recipient())) {
+        errors.external = src.accountNumber === recipient() ? 'You cannot transfer to the same account.' : '';
       }
       amountField.setError(errors.amount);
       externalField.setError(errors.external);
@@ -452,35 +463,53 @@ export function transferView({ go }) {
       const a = Number(value);
       const target = toOwn.checked
         ? accounts.find((x) => x.accountId === ownTarget.value)
-        : toBank.checked ? { accountNumber: cleanNumber(), bank: bank.value } : { accountNumber: external.value.trim() };
+        : toBank.checked ? { accountNumber: cleanNumber(), bank: bank.value } : { accountNumber: recipient() };
       const newBalance = (cents(src.balance) - cents(value)) / 100;
 
+      const reference = note.value.trim() || undefined;
+      const body = {
+        fromAccountId: src.accountId,
+        ...(toOwn.checked ? { toAccountId: target.accountId } : { toAccountNumber: target.accountNumber, toBank: target.bank }),
+        amount: value,
+        description: reference,
+      };
+
+      // Who gets the money: one wrong digit could be another customer.
+      let owner = null;
+      if (toOther.checked) {
+        submit.disabled = true;
+        try {
+          owner = (await api.lookup(target.accountNumber)).name;
+        } catch (err) {
+          if (err.code === 'ERR_ACCOUNT_NOT_FOUND') { externalField.setError(err.message); external.focus(); } else ignoreExpired(err);
+          return;
+        } finally { submit.disabled = false; }
+      }
+
       // Client-side check of the overdraft rule. The server checks again inside the transaction.
-      const limitExceeded = cents(value) > cents(src.available);
-      if (limitExceeded) {
-        await insufficientFundsModal(src, a);
+      if (cents(value) > cents(src.available)) {
+        submit.disabled = true;
+        const err = await sendRefusal((key) => api.transfer({ ...body, onlyRefusal: true }, key));
+        submit.disabled = false;
+        if (err?.code === 'ERR_INSUFFICIENT_FUNDS') await insufficientFundsModal(src, a, err.message);
+        else if (err) ignoreExpired(err);
         amount.focus();
         return;
       }
 
       const overdraft = src.type === 'CURRENT' && newBalance < 0;
-      const to = target.bank ? withBank(target.accountNumber, target.bank) : target.type ? accountLabel(target) : `Customer account ${formatAccountNumber(target.accountNumber)}`;
-      const reference = note.value.trim() || undefined;
+      const to = target.bank ? withBank(target.accountNumber, target.bank) : target.type ? accountLabel(target) : [h('strong', {}, owner), h('br'), formatAccountNumber(target.accountNumber)];
       await confirmMovement({
         go,
         title: overdraft ? 'Overdraft warning' : 'Confirm transfer',
         overdraft,
         intro: overdraft ? `This transfer uses ${money(-newBalance)} of your ${money(src.overdraftLimit)} overdraft. Your Current balance will be negative.` : null,
         rows: [['From', accountLabel(src)], ['To', to], ['Amount', h('strong', {}, money(a))],
+          ...(reference ? [['Reference', reference]] : []),
           ['Balance after', h('span', { class: newBalance < 0 ? 'negative' : '' }, money(newBalance))]],
         confirmLabel: overdraft ? 'Use overdraft and send' : `Send ${money(a)}`,
         details: ['transfer', src.accountId, target.bank, target.accountNumber, cents(value), reference],
-        send: (key) => api.transfer({
-          fromAccountId: src.accountId,
-          ...(toOwn.checked ? { toAccountId: target.accountId } : { toAccountNumber: target.accountNumber, toBank: target.bank }),
-          amount: value,
-          description: reference,
-        }, key),
+        send: (key) => api.transfer(body, key),
         onFunds: (message) => insufficientFundsModal(src, a, message),
       });
     }

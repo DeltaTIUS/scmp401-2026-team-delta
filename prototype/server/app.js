@@ -32,7 +32,7 @@ const TX_TYPES = ['DEPOSIT', 'WITHDRAWAL', 'TRANSFER_INTERNAL', 'TRANSFER_EXTERN
 // the database, so all server instances share the count. High on purpose: a whole
 // class on one Wi-Fi shares one IP. The lockout after wrong passwords
 // (MAX_FAILED_LOGINS) protects each account on top of this.
-const RATE_LIMITS = { login: 100, mfa: 100, register: 40 };
+const RATE_LIMITS = { login: 100, mfa: 100, register: 40, lookup: 100 };
 
 const PARAM_RULES = {
   OVERDRAFT_LIMIT_DEFAULT: { min: 0, max: 500 },
@@ -168,6 +168,16 @@ function createApp({
   }
 
   const getUser = (userId, c) => (isUuid(userId) ? one('SELECT * FROM auth.users WHERE user_id = $1', [userId], c) : null);
+
+  // Counts a wrong code for this step token. After MFA_MAX_ATTEMPTS the token stops working: returns true.
+  async function tooManyWrongCodes(claims) {
+    const { wrong_codes: wrong } = await one(`INSERT INTO auth.mfa_attempts (token_id, wrong_codes, expires_at)
+      VALUES ($1, 1, to_timestamp($2)) ON CONFLICT (token_id)
+      DO UPDATE SET wrong_codes = auth.mfa_attempts.wrong_codes + 1 RETURNING wrong_codes`, [claims.jti, claims.exp]);
+    if (wrong < MFA_MAX_ATTEMPTS) return false;
+    await revoke(claims.jti, claims.exp);
+    return true;
+  }
 
   // Returns null for a wrong code, otherwise the id to give to useCode().
   async function codeIsValid(userId, code) {
@@ -331,6 +341,9 @@ function createApp({
     const codeId = await codeIsValid(user.user_id, code);
     if (!codeId) {
       await audit(pool, { req, actor: user.user_id, type: 'MFA_ENROLL_FAILED', result: 'FAILURE' });
+      if (await tooManyWrongCodes(claims)) {
+        throw new ApiError(401, 'ERR_SESSION_EXPIRED', 'Too many wrong codes. Log in with your email and password to try the setup again.');
+      }
       throw new ApiError(401, 'ERR_INVALID_MFA', 'The verification code is not correct.');
     }
     await useCode(codeId);
@@ -375,6 +388,17 @@ function createApp({
     }
     await pool.query(`UPDATE auth.users SET failed_login_count = 0, locked_until = NULL,
       status = CASE status WHEN 'LOCKED' THEN 'ACTIVE' ELSE status END WHERE user_id = $1`, [user.user_id]);
+    // Someone who left before finishing the authenticator setup continues it here, after the right password.
+    const factor = await one(`SELECT method, secret_enc FROM auth.mfa_factors WHERE user_id = $1
+      ORDER BY is_verified DESC, created_at DESC LIMIT 1`, [user.user_id]);
+    const { verified } = await one('SELECT COALESCE(bool_or(is_verified), FALSE) AS verified FROM auth.mfa_factors WHERE user_id = $1', [user.user_id]);
+    if (factor?.secret_enc && !verified) {
+      return res.json({
+        mfaRequired: true,
+        mfaSetup: { method: factor.method, otpauthUri: totp.otpauthUri(totp.decryptSecret(factor.secret_enc, key), user.email) },
+        mfaToken: signStage(user, 'enroll'),
+      });
+    }
     res.json({ mfaRequired: true, mfaToken: signStage(user, 'mfa') });
   });
 
@@ -387,11 +411,7 @@ function createApp({
     const codeId = await codeIsValid(user.user_id, code);
     if (!codeId) {
       await audit(pool, { req, actor: user.user_id, type: 'MFA_FAILED', result: 'FAILURE' });
-      const { wrong_codes: wrong } = await one(`INSERT INTO auth.mfa_attempts (token_id, wrong_codes, expires_at)
-        VALUES ($1, 1, to_timestamp($2)) ON CONFLICT (token_id)
-        DO UPDATE SET wrong_codes = auth.mfa_attempts.wrong_codes + 1 RETURNING wrong_codes`, [claims.jti, claims.exp]);
-      if (wrong >= MFA_MAX_ATTEMPTS) {
-        await revoke(claims.jti, claims.exp); // contract 5.5: start again from the login
+      if (await tooManyWrongCodes(claims)) { // contract 5.5: start again from the login
         throw new ApiError(401, 'ERR_INVALID_MFA', 'Too many wrong codes. Please log in again.');
       }
       throw new ApiError(401, 'ERR_INVALID_MFA', 'The verification code is not correct.');
@@ -453,6 +473,16 @@ function createApp({
       cashLimit: dollars(rules.DAILY_WITHDRAWAL_CENTS),
       cashLeft: dollars(Math.max(0, rules.DAILY_WITHDRAWAL_CENTS - (taken.get(a.account_id) ?? 0))),
     })));
+  });
+
+  // Who gets the money? Shown before a transfer is confirmed: first name and one letter only.
+  api.get('/accounts/lookup/:number', auth, requireRole('CUSTOMER'), async (req, res) => {
+    await rateLimit(req, 'lookup');
+    const found = /^[0-9]{10}$/.test(req.params.number) && await one(`SELECT u.full_name FROM account.accounts a
+      JOIN auth.users u ON u.user_id = a.user_id WHERE a.account_number = $1 AND a.status <> 'CLOSED'`, [req.params.number]);
+    if (!found) throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'No customer has this account number. Please check it.');
+    const names = found.full_name.trim().split(/\s+/);
+    res.json({ name: names.length > 1 ? `${names[0]} ${[...names.at(-1)][0]}.` : names[0] });
   });
 
   // Transfers, deposit, withdraw and open Savings: server/money.js (same

@@ -209,6 +209,11 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
           const err = rules.checkDebit(src, amount, await savingsMinCents(client));
           if (err) throw new ApiError(400, err.code, err.message);
           if (p.kind === 'WITHDRAWAL') await checkDailyLimit(client, src.account_id, amount);
+          // The page already told the customer "not enough money" and only wants the refusal saved.
+          // If the balance grew meanwhile, nothing may move without a new confirmation.
+          if (p.req.body?.onlyRefusal === true) {
+            throw new ApiError(409, 'ERR_BALANCE_CHANGED', 'Your balance has just changed. Please review the amount again.');
+          }
           await addToBalance(client, src.account_id, -amount);
         }
         if (dst) await addToBalance(client, dst.account_id, amount);
@@ -248,7 +253,7 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
       });
     } catch (raw) {
       const err = mapDbError(raw);
-      if (err instanceof ApiError && err.code !== 'ERR_DUPLICATE_REQUEST') {
+      if (err instanceof ApiError && !['ERR_DUPLICATE_REQUEST', 'ERR_BALANCE_CHANGED'].includes(err.code)) {
         await recordFailure({ req: p.req, kind: p.kind, otherBank: p.otherBank, requestId, amount, userId: user.user_id }, ctx, err);
       }
       throw err;

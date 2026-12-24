@@ -107,6 +107,7 @@ export const api = {
   changePassword: (body) => request('POST', '/me/password', { body }),
   myCard: () => request('GET', '/me/card'),
 
+  lookup: (accountNumber) => request('GET', `/accounts/lookup/${encodeURIComponent(accountNumber)}`),
   myAccounts: () => request('GET', '/accounts/me'),
   transfer: (body, idempotencyKey) => request('POST', '/transfers', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
   deposit: (body, idempotencyKey) => request('POST', '/transactions/deposit', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
