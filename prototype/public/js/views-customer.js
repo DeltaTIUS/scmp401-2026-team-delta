@@ -58,9 +58,10 @@ function pageHeader(title, subtitle, iconName = null) {
       subtitle ? h('p', { class: 'muted' }, subtitle) : null));
 }
 
+// The server sends the status of this moment with the accounts, not the one from the login.
+const isFrozen = (accounts) => accounts.some((a) => a.frozen);
 function frozenBanner(accounts) {
-  const user = session.user;
-  if ((user && user.status === 'FROZEN') || accounts.some((a) => a.status === 'FROZEN')) {
+  if (isFrozen(accounts)) {
     return h('div', { class: 'banner banner-warning', role: 'status' },
       h('span', { class: 'banner-icon' }, icon('lock', 22)),
       h('p', { class: 'banner-text' }, h('strong', {}, 'Your account is frozen.'),
@@ -158,6 +159,18 @@ export function dashboardView({ registerTimer }) {
     insightSlot.replaceChildren(insightBars(monthSummary(items)));
   }
 
+  // While frozen, the links to the money pages are off. They come back at the next refresh after an unfreeze.
+  let page = null;
+  function lockLinks(frozen) {
+    page.querySelectorAll('.hero-cta, .quick, .account-empty').forEach((a) => {
+      const href = a.dataset.to || a.getAttribute('href');
+      if (href === '#/card') return;
+      a.dataset.to = href;
+      if (frozen) { a.removeAttribute('href'); a.setAttribute('role', 'link'); a.setAttribute('aria-disabled', 'true'); }
+      else { a.setAttribute('href', href); a.removeAttribute('role'); a.removeAttribute('aria-disabled'); }
+    });
+  }
+
   async function load() {
     try {
       const [accounts, history] = await Promise.all([api.myAccounts(), api.history({ size: 6 })]);
@@ -173,6 +186,7 @@ export function dashboardView({ registerTimer }) {
         if (old !== undefined && Number(old) !== a.balance) cards.querySelector(`#card-${a.accountId} .balance`).classList.add('flash');
       });
       frozenSlot.replaceChildren(frozenBanner(accounts) || '');
+      lockLinks(isFrozen(accounts));
       recent.replaceChildren(transactionList(history.items));
       updated.textContent = `Updated ${new Date().toLocaleTimeString('en-GB')}`;
       // The charts read more history, so only load them again after a new transaction.
@@ -182,10 +196,9 @@ export function dashboardView({ registerTimer }) {
         lastSeen = seen;
       }
     } catch (err) {
-      ignoreExpired(err);
+      if (err.code !== 'ERR_SESSION_EXPIRED') showError(err, { scroll: false }); // runs every 30 seconds: do not move the page
     }
   }
-  load();
   registerTimer(setInterval(load, 30000)); // live balances while the page is open (each refresh is an audited balance inquiry)
 
   const action = (href, name, label, soft = false) => h('a', { class: 'quick', href },
@@ -193,7 +206,7 @@ export function dashboardView({ registerTimer }) {
   const user = session.user;
   const hour = new Date().getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
-  return h('div', {}, frozenSlot, h('div', { class: 'dash' },
+  page = h('div', {}, frozenSlot, h('div', { class: 'dash' },
     h('section', { class: 'dash-hero', 'aria-labelledby': 'page-title' },
       h('div', { class: 'hero-text' },
         h('h1', { id: 'page-title', tabindex: '-1' }, `${greeting}, ${user.fullName.split(' ')[0]}`),
@@ -213,6 +226,8 @@ export function dashboardView({ registerTimer }) {
       h('h2', { id: 'insight-title' }, `Spending in ${new Date().toLocaleDateString('en-GB', { month: 'long' })}`), insightSlot),
     h('section', { class: 'card dash-recent', 'aria-labelledby': 'recent-title' },
       h('div', { class: 'card-head' }, h('h2', { id: 'recent-title' }, 'Latest transactions'), h('a', { href: '#/history' }, 'See all')), recent)));
+  load();
+  return page;
 }
 
 // ---------- Deposit and Withdraw ----------
@@ -227,6 +242,7 @@ function cashView({ go }, kind) {
     const amountField = field({ label: 'Amount (USD)', input: amount, lead: '$' });
     const preview = h('p', { class: 'preview', 'aria-live': 'polite' });
     const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, deposit ? 'Review deposit' : 'Review withdrawal');
+    submit.disabled = isFrozen(accounts);
     const account = () => accounts.find((a) => a.accountId === select.value);
     // The most that can leave as cash now: the balance rule and what is left of the 24-hour cash limit.
     const most = () => Math.max(0, Math.min(account().available, account().cashLeft));
@@ -276,6 +292,7 @@ function cashView({ go }, kind) {
         details: [kind, a.accountId, cents(value)],
         send: (key) => api[kind]({ accountId: a.accountId, amount: value }, key),
         onFunds: (message) => insufficientFundsModal(a, Number(value), message),
+        fieldFor: { ERR_LIMIT_EXCEEDED: amountField, ERR_INVALID_AMOUNT: amountField },
       });
     } },
     field({ label: deposit ? 'Deposit into' : 'Withdraw from', input: select, lead: deposit ? 'deposit' : 'withdraw' }), amountField,
@@ -297,7 +314,7 @@ async function sendRefusal(send) {
 }
 
 // Confirmation window, the request itself and the error handling for every money movement.
-async function confirmMovement({ go, title, overdraft = false, intro, rows, confirmLabel, details, send, onFunds, onDone }) {
+async function confirmMovement({ go, title, overdraft = false, intro, rows, confirmLabel, details, send, onFunds, onDone, fieldFor = {} }) {
   let failure = null;
   let result = null;
   const answer = await openModal({
@@ -319,6 +336,7 @@ async function confirmMovement({ go, title, overdraft = false, intro, rows, conf
   if (failure) {
     // The server is the final judge: it checks every rule again under the lock.
     if (failure.code === 'ERR_INSUFFICIENT_FUNDS' && onFunds) await onFunds(failure.message);
+    else if (fieldFor[failure.code]) fieldFor[failure.code].fail(failure.message);
     else if (failure.code === 'ERR_DUPLICATE_REQUEST') showBanner('info', 'This was already sent once, so nothing was sent again. Check your transactions.');
     else if (failure.code === 'ERR_NETWORK' || failure.status >= 500) showBanner('error', 'We did not get an answer. Check your transactions first. Sending the same details again is safe.', failure.code);
     else ignoreExpired(failure);
@@ -338,7 +356,7 @@ export function openSavingsView({ go }) {
     const src = accounts.find((a) => a.type === 'CURRENT');
     if (!src) { slot.replaceChildren(h('p', {}, 'You need a Current account first.')); return; }
     // Savings start with the customer's own money, never with the overdraft.
-    if (src.balance < SAVINGS_MIN) {
+    if (!isFrozen(accounts) && src.balance < SAVINGS_MIN) {
       slot.replaceChildren(h('div', { class: 'card stack form-card' },
         h('p', {}, `You need at least ${money(SAVINGS_MIN)} in your Current account. You have ${money(src.balance)}.`),
         h('a', { class: 'btn btn-primary btn-block', href: '#/deposit' }, 'Deposit money first')));
@@ -364,7 +382,7 @@ export function openSavingsView({ go }) {
       });
     } }, amountField, quickAmounts(amount, [100, 200, 500]),
     h('div', { class: 'form-actions' },
-      h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Review'),
+      h('button', { type: 'submit', class: 'btn btn-primary btn-block', disabled: isFrozen(accounts) }, 'Review'),
       h('a', { class: 'btn btn-secondary btn-block', href: '#/dashboard' }, 'Cancel'))));
   }).catch(ignoreExpired);
   return h('div', { class: 'stack-lg narrow' }, pageHeader('Open a Savings account', `Earn interest. Keep at least ${money(SAVINGS_MIN)} in it.`, 'savings'), slot);
@@ -419,7 +437,7 @@ export function transferView({ go }) {
       externalField.hidden = !toOther.checked;
       bankField.hidden = !toBank.checked;
       bankNumberField.hidden = !toBank.checked;
-      availability.textContent = src.type === 'CURRENT'
+      availability.textContent = src.frozen ? `Available: ${money(0)} while your account is frozen` : src.type === 'CURRENT'
         ? `Available: ${money(src.available)} (balance ${money(src.balance)} + overdraft ${money(src.overdraftLimit)})`
         : `Available: ${money(Math.max(0, src.available))} (Savings must keep ${money(SAVINGS_MIN)})`;
     }
@@ -436,7 +454,7 @@ export function transferView({ go }) {
     [from, amount].forEach((el) => el.addEventListener('input', showAfter));
     from.addEventListener('change', showAfter);
 
-    const submit = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Review transfer');
+    const submit = h('button', { type: 'submit', class: 'btn btn-primary', disabled: isFrozen(accounts) }, 'Review transfer');
 
     async function onSubmit(e) {
       e.preventDefault();
@@ -455,8 +473,10 @@ export function transferView({ go }) {
       externalField.setError(errors.external);
       bankNumberField.setError(errors.bank);
       if (errors.amount || errors.external || errors.bank) {
-        showBanner('error', 'Please fix the highlighted fields.', errors.amount ? 'ERR_INVALID_AMOUNT' : 'ERR_VALIDATION');
-        (errors.amount ? amount : errors.bank ? bankNumber : external).focus();
+        // The first wrong field from the top of the form.
+        if (errors.external) externalField.fail(errors.external);
+        else if (errors.bank) bankNumberField.fail(errors.bank);
+        else amountField.fail(errors.amount);
         return;
       }
 
@@ -481,7 +501,7 @@ export function transferView({ go }) {
         try {
           owner = (await api.lookup(target.accountNumber)).name;
         } catch (err) {
-          if (err.code === 'ERR_ACCOUNT_NOT_FOUND') { externalField.setError(err.message); external.focus(); } else ignoreExpired(err);
+          if (err.code === 'ERR_ACCOUNT_NOT_FOUND') externalField.fail(err.message); else ignoreExpired(err);
           return;
         } finally { submit.disabled = false; }
       }
@@ -511,6 +531,7 @@ export function transferView({ go }) {
         details: ['transfer', src.accountId, target.bank, target.accountNumber, cents(value), reference],
         send: (key) => api.transfer(body, key),
         onFunds: (message) => insufficientFundsModal(src, a, message),
+        fieldFor: { ERR_INVALID_AMOUNT: amountField, ...(toOther.checked && { ERR_ACCOUNT_NOT_FOUND: externalField }) },
       });
     }
 

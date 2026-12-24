@@ -5,7 +5,9 @@
 This document specifies the software system architecture of the Secure Web-Based Banking System for Milestone 2 (Sprint 2). It turns the requirements of the Milestone 1 Software Requirements Specification ([`docs/SRS.md`](../SRS.md)) into a solution design: the architectural patterns, the components and their interfaces, the security architecture, and the quality attribute trade-offs.
 
 Every design decision in this document names the SRS requirement it satisfies (UR-x, SR-x.y, or the NFR section). Section 6 lists this traceability in full. The intended readers are the course instructor, the members of Team Delta, and any developer who later implements the system.
-
+gsfhjkdfngiusyghekfywthgfoiuefrtghiser
+sjrhghsherguhgurbthnjsrt
+srguyerguyser
 ## 1.2 Scope Carried Over from the SRS
 
 ### In scope

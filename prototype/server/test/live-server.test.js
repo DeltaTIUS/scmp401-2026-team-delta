@@ -394,6 +394,19 @@ test('account lookup shows a short name only, and onlyRefusal saves a refusal bu
   assert.deepEqual(items.filter((t) => t.status === 'FAILED').map((t) => t.failureCode).sort(), ['ERR_INSUFFICIENT_FUNDS', 'ERR_LIMIT_EXCEEDED']);
 });
 
+test('a freeze shows in a session that is already open, and an unfreeze too', async () => {
+  const c = await newCustomer(17);
+  const see = async () => (await live('GET', '/accounts/me', { token: c.token })).body[0];
+  const set = (status) => ctx.pool.query('UPDATE auth.users SET status = $1 WHERE email = $2', [status, c.email]);
+  const before = await see();
+  assert.deepEqual([before.frozen, before.available, before.cashLeft], [false, 5500, 2000]);
+  await set('FROZEN');
+  const frozen = await see();
+  assert.deepEqual([frozen.frozen, frozen.available, frozen.cashLeft, frozen.balance], [true, 0, 0, 5000]);
+  await set('ACTIVE');
+  assert.deepEqual(await see(), before);
+});
+
 test('the demo users have about 30 days of history for the chart', async () => {
   const token = await login('sara@demo.bank', 'Demo@1234');
   const history = (await live('GET', '/transactions/history?size=100', { token })).body;
