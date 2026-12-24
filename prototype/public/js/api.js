@@ -1,7 +1,8 @@
 // Calls to the REST API (/api/v1). Every request carries Authorization: Bearer <JWT>.
 // The token is kept in memory only (a module variable), never in localStorage or
 // sessionStorage, so a script injected into the page cannot read it from storage.
-// Reloading the page ends the session. The server sends a fresh token in
+// After a reload the server gives a new token, using a cookie this code cannot read.
+// Only the login's id (not a secret) is kept, for this tab. The server sends a fresh token in
 // X-Access-Token on every authenticated response, and it replaces this one.
 
 export class ApiError extends Error {
@@ -18,19 +19,39 @@ export const onSessionExpired = (fn) => { sessionExpiredHandler = fn; };
 
 let memory = { token: null, user: null, pendingMfa: null };
 
+// Remembers which login this tab had. Storage can be blocked: then a reload logs out, as before.
+const SESSION_ID = 'sessionId';
+const keepId = (id) => { try { if (id) sessionStorage.setItem(SESSION_ID, id); else sessionStorage.removeItem(SESSION_ID); } catch { /* blocked */ } };
+const savedId = () => { try { return sessionStorage.getItem(SESSION_ID); } catch { return null; } };
+
 export const session = {
   get token() { return memory.token; },
   get user() { return memory.user; },
-  start({ accessToken, user }) {
+  start({ accessToken, user, sessionId }) {
     memory = { token: accessToken, user, pendingMfa: null };
+    keepId(sessionId);
   },
   clear() {
     memory = { token: null, user: null, pendingMfa: null };
+    keepId(null);
   },
   // Pending second-factor step (short-lived mfaToken, no account access).
   setPendingMfa(data) { memory.pendingMfa = data; },
   get pendingMfa() { return memory.pendingMfa; },
 };
+
+// Called once when the page loads. Returns false when there is no login to continue.
+export async function restoreSession() {
+  const sessionId = savedId();
+  if (!sessionId) return false;
+  try {
+    session.start(await request('POST', '/auth/session', { body: { sessionId } }));
+    return true;
+  } catch (err) {
+    if (err.status === 401) keepId(null);
+    return false;
+  }
+}
 
 const zeroBased = (f = {}) => (f.page ? { ...f, page: f.page - 1 } : f);
 
@@ -81,6 +102,12 @@ export const api = {
   verifyMfa: (mfaToken, code) => request('POST', '/auth/mfa/verify', { body: { mfaToken, code } }),
   logout: () => request('POST', '/auth/logout'),
 
+  me: () => request('GET', '/me'),
+  changeName: (fullName) => request('PATCH', '/me', { body: { fullName } }),
+  changePassword: (body) => request('POST', '/me/password', { body }),
+  myCard: () => request('GET', '/me/card'),
+
+  lookup: (accountNumber) => request('GET', `/accounts/lookup/${encodeURIComponent(accountNumber)}`),
   myAccounts: () => request('GET', '/accounts/me'),
   transfer: (body, idempotencyKey) => request('POST', '/transfers', { body, headers: { 'Idempotency-Key': idempotencyKey } }),
   deposit: (body, idempotencyKey) => request('POST', '/transactions/deposit', { body, headers: { 'Idempotency-Key': idempotencyKey } }),

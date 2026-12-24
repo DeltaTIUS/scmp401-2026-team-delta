@@ -21,6 +21,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const ACCOUNT_NUMBER_RE = /^[0-9]{10}$/;
 
 // '1200.00' or 1200 or '-35.5' -> cents (integer)
+const usd = (cents) => (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+
 function centsFromDb(value) {
   const text = String(value).trim();
   const m = /^(-)?(\d+)(?:\.(\d{1,2}))?$/.exec(text);
@@ -126,6 +128,19 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
     return err;
   }
 
+  // Runs after the row lock, so two withdrawals at once cannot both use the same room.
+  async function checkDailyLimit(client, accountId, amount) {
+    const { rows } = await client.query(
+      `SELECT COALESCE(SUM(amount), 0)::text AS taken FROM ledger.transactions
+       WHERE source_account_id = $1 AND tx_type = 'WITHDRAWAL' AND status = 'COMPLETED'
+         AND created_at > now() - interval '24 hours'`, [accountId]);
+    const left = Math.max(0, rules.DAILY_WITHDRAWAL_CENTS - centsFromDb(rows[0].taken));
+    if (amount > left) {
+      throw new ApiError(400, 'ERR_LIMIT_EXCEEDED',
+        `You can withdraw ${usd(rules.DAILY_WITHDRAWAL_CENTS)} from one account in 24 hours. You have ${usd(left)} left.`);
+    }
+  }
+
   // Runs one money movement. p = { req, kind, sourceId?, targetId?, targetNumber?, ownTargetOnly? }
   async function moveMoney(p) {
     const requestId = readIdempotencyKey(p.req);
@@ -193,19 +208,26 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
         if (src) {
           const err = rules.checkDebit(src, amount, await savingsMinCents(client));
           if (err) throw new ApiError(400, err.code, err.message);
+          if (p.kind === 'WITHDRAWAL') await checkDailyLimit(client, src.account_id, amount);
+          // The page already told the customer "not enough money" and only wants the refusal saved.
+          // If the balance grew meanwhile, nothing may move without a new confirmation.
+          if (p.req.body?.onlyRefusal === true) {
+            throw new ApiError(409, 'ERR_BALANCE_CHANGED', 'Your balance has just changed. Please review the amount again.');
+          }
           await addToBalance(client, src.account_id, -amount);
         }
         if (dst) await addToBalance(client, dst.account_id, amount);
 
         let type = p.kind;
-        if (p.kind === 'TRANSFER') type = dst.user_id === user.user_id ? 'TRANSFER_INTERNAL' : 'TRANSFER_EXTERNAL';
+        if (p.kind === 'TRANSFER') type = dst?.user_id === user.user_id ? 'TRANSFER_INTERNAL' : 'TRANSFER_EXTERNAL';
         const tx = await insertLedger(client, {
           sourceId: src?.account_id, targetId: dst?.account_id, amount, type,
           status: 'COMPLETED', requestId, userId: user.user_id,
         });
         // Audit row in the same transaction: both are saved or neither.
         await audit(client, { req: p.req, actor: user.user_id, type, accountId: (src ?? dst).account_id,
-          txId: tx.transaction_id, amount, result: 'SUCCESS' });
+          txId: tx.transaction_id, amount, result: 'SUCCESS',
+          details: p.otherBank ? `BANK:${p.otherBank.bank}:${p.otherBank.accountNumber}` : null });
 
         // Receipt: balances after, only for the caller's own accounts.
         const ownIds = [src, dst].filter((a) => a && a.user_id === user.user_id).map((a) => a.account_id);
@@ -217,7 +239,8 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
           transactionId: tx.transaction_id,
           type,
           from: src ? src.account_number : null,
-          to: dst ? dst.account_number : null,
+          to: dst ? dst.account_number : p.otherBank?.accountNumber ?? null,
+          ...(p.otherBank && { toBank: p.otherBank.bank }),
           amount: dollars(amount),
           status: 'COMPLETED',
           createdAt: iso(tx.created_at),
@@ -230,8 +253,8 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
       });
     } catch (raw) {
       const err = mapDbError(raw);
-      if (err instanceof ApiError && err.code !== 'ERR_DUPLICATE_REQUEST') {
-        await recordFailure({ req: p.req, kind: p.kind, requestId, amount, userId: user.user_id }, ctx, err);
+      if (err instanceof ApiError && !['ERR_DUPLICATE_REQUEST', 'ERR_BALANCE_CHANGED'].includes(err.code)) {
+        await recordFailure({ req: p.req, kind: p.kind, otherBank: p.otherBank, requestId, amount, userId: user.user_id }, ctx, err);
       }
       throw err;
     }
@@ -248,7 +271,7 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
         if ((ctx.src || ctx.dst) && !rows.length) {
           let type = p.kind;
           if (p.kind === 'TRANSFER') {
-            type = ctx.dst && ctx.dst.user_id !== p.userId ? 'TRANSFER_EXTERNAL' : 'TRANSFER_INTERNAL';
+            type = p.otherBank || (ctx.dst && ctx.dst.user_id !== p.userId) ? 'TRANSFER_EXTERNAL' : 'TRANSFER_INTERNAL';
           }
           const tx = await insertLedger(client, {
             sourceId: ctx.src?.account_id, targetId: ctx.dst?.account_id, amount: p.amount, type,
@@ -258,7 +281,8 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
         }
         await audit(client, { req: p.req, actor: p.userId, type: `${p.kind}_FAILED`,
           accountId: (ctx.src ?? ctx.dst)?.account_id ?? null, txId, amount: p.amount,
-          result: 'FAILURE', details: err.code });
+          result: 'FAILURE',
+          details: p.otherBank ? `BANK:${p.otherBank.bank}:${p.otherBank.accountNumber}:${err.code}` : err.code });
       });
     } catch (e) {
       // Never hide the real error from the customer because logging failed.
@@ -271,14 +295,24 @@ function registerMoneyRoutes(api, { db, auth, requireRole, audit, param, ApiErro
   // Body: { fromAccountId, toAccountId | toAccountNumber, amount, description? }
   // toAccountId = internal (own accounts), toAccountNumber = external (CR-1).
   api.post('/transfers', auth, requireRole('CUSTOMER'), async (req, res) => {
-    const { fromAccountId, toAccountId, toAccountNumber, description } = req.body ?? {};
+    const { fromAccountId, toAccountId, toAccountNumber, toBank, description } = req.body ?? {};
     if (typeof fromAccountId !== 'string' || (toAccountId === undefined && toAccountNumber === undefined)) {
       throw new ApiError(400, 'ERR_VALIDATION', 'fromAccountId and toAccountId or toAccountNumber are required.');
     }
     if (description !== undefined && (typeof description !== 'string' || description.length > 140)) {
       throw new ApiError(400, 'ERR_VALIDATION', 'description must be text of at most 140 characters.');
     }
-    const receipt = await moveMoney({
+    // Another bank (demo): the money leaves our customer's account under the same rules.
+    // No real bank is contacted. The bank and account are kept in the audit row.
+    let otherBank = null;
+    if (toBank !== undefined) {
+      const accountNumber = typeof toAccountNumber === 'string' ? toAccountNumber.replace(/\s/g, '').toUpperCase() : '';
+      if (toAccountId !== undefined || !rules.OTHER_BANKS.includes(toBank) || !rules.OTHER_BANK_ACCOUNT_RE.test(accountNumber)) {
+        throw new ApiError(400, 'ERR_VALIDATION', 'Choose a bank and enter an account number of 8 to 34 letters and digits.');
+      }
+      otherBank = { bank: toBank, accountNumber };
+    }
+    const receipt = await moveMoney(otherBank ? { req, kind: 'TRANSFER', sourceId: fromAccountId, otherBank } : {
       req, kind: 'TRANSFER', sourceId: fromAccountId,
       targetId: toAccountId, targetNumber: toAccountId === undefined ? toAccountNumber : undefined,
     });

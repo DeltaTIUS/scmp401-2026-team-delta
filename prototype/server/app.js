@@ -14,6 +14,8 @@ const jwt = require('jsonwebtoken');
 const { BCRYPT_COST } = require('./db');
 const { inTransaction } = require('./pg');
 const { registerMoneyRoutes } = require('./money');
+const { registerProfileRoutes, isValidName } = require('./profile');
+const securityHeaders = require('./security-headers');
 const totp = require('./totp');
 const rules = require('./rules');
 
@@ -30,7 +32,7 @@ const TX_TYPES = ['DEPOSIT', 'WITHDRAWAL', 'TRANSFER_INTERNAL', 'TRANSFER_EXTERN
 // the database, so all server instances share the count. High on purpose: a whole
 // class on one Wi-Fi shares one IP. The lockout after wrong passwords
 // (MAX_FAILED_LOGINS) protects each account on top of this.
-const RATE_LIMITS = { login: 100, mfa: 100, register: 40 };
+const RATE_LIMITS = { login: 100, mfa: 100, register: 40, lookup: 100 };
 
 const PARAM_RULES = {
   OVERDRAFT_LIMIT_DEFAULT: { min: 0, max: 500 },
@@ -127,13 +129,28 @@ function createApp({
       ON CONFLICT (token_id) DO NOTHING`, [jti, exp]);
   }
 
-  function signAccess(user) {
-    return jwt.sign({ sub: user.user_id, role: user.role, stage: 'access' }, secret,
+  // Changes when the password changes, so every older token of this user stops working.
+  const passwordVersion = (user) => crypto.createHmac('sha256', secret).update(`pv:${user.password_hash}`).digest('base64url').slice(0, 16);
+
+  // sid is the same in every token of one login, so a logout ends all of them at once.
+  function signAccess(user, sid) {
+    return jwt.sign({ sub: user.user_id, role: user.role, stage: 'access', sid, pv: passwordVersion(user) }, secret,
       { algorithm: 'HS256', expiresIn: ACCESS_TTL_SECONDS, jwtid: crypto.randomUUID() });
   }
 
+  // Keeps the login after a page reload. The page's own code cannot read this cookie
+  // (HttpOnly), other sites cannot send it (SameSite=Strict), and it only goes to
+  // /auth/session. One cookie per login, so two tabs can hold two different users.
+  const cookieName = (sid) => `delta_session_${sid}`;
+  const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: Boolean(process.env.VERCEL), path: '/api/v1/auth/session' };
+  function setSessionCookie(res, user, sid) {
+    const token = jwt.sign({ sub: user.user_id, stage: 'reload', sid, pv: passwordVersion(user) }, secret,
+      { algorithm: 'HS256', expiresIn: ACCESS_TTL_SECONDS, jwtid: crypto.randomUUID() });
+    res.cookie(cookieName(sid), token, { ...cookieOptions, maxAge: ACCESS_TTL_SECONDS * 1000 });
+  }
+
   function signStage(user, stage) {
-    return jwt.sign({ sub: user.user_id, stage }, secret,
+    return jwt.sign({ sub: user.user_id, stage, ...(user.password_hash && { pv: passwordVersion(user) }) }, secret,
       { algorithm: 'HS256', expiresIn: MFA_TTL_SECONDS, jwtid: crypto.randomUUID() });
   }
 
@@ -152,18 +169,40 @@ function createApp({
 
   const getUser = (userId, c) => (isUuid(userId) ? one('SELECT * FROM auth.users WHERE user_id = $1', [userId], c) : null);
 
+  // Counts a wrong code for this step token. After MFA_MAX_ATTEMPTS the token stops working: returns true.
+  async function tooManyWrongCodes(claims) {
+    const { wrong_codes: wrong } = await one(`INSERT INTO auth.mfa_attempts (token_id, wrong_codes, expires_at)
+      VALUES ($1, 1, to_timestamp($2)) ON CONFLICT (token_id)
+      DO UPDATE SET wrong_codes = auth.mfa_attempts.wrong_codes + 1 RETURNING wrong_codes`, [claims.jti, claims.exp]);
+    if (wrong < MFA_MAX_ATTEMPTS) return false;
+    await revoke(claims.jti, claims.exp);
+    return true;
+  }
+
+  // Returns null for a wrong code, otherwise the id to give to useCode().
   async function codeIsValid(userId, code) {
-    if (devCode && String(code) === devCode) return true;
+    if (devCode && String(code) === devCode) return crypto.randomUUID();
     const factor = await one(`SELECT * FROM auth.mfa_factors WHERE user_id = $1 AND method = 'TOTP'
       ORDER BY is_verified DESC, created_at DESC LIMIT 1`, [userId]);
-    if (!factor || !factor.secret_enc) return false;
-    return totp.verifyCode(totp.decryptSecret(factor.secret_enc, key), code);
+    if (!factor || !factor.secret_enc) return null;
+    const step = totp.matchingStep(totp.decryptSecret(factor.secret_enc, key), code);
+    return step === null ? null : totp.usedCodeId(userId, step);
+  }
+
+  // Each code works once (RFC 6238, 5.2). Stored next to the ended sessions until it is too old to be valid.
+  async function useCode(codeId, status = 401) {
+    const { rowCount } = await current().query(`INSERT INTO auth.revoked_tokens (token_id, expires_at)
+      VALUES ($1, now() + interval '2 minutes') ON CONFLICT (token_id) DO NOTHING`, [codeId]);
+    if (rowCount === 0) {
+      throw new ApiError(status, 'ERR_CODE_USED', 'This code was already used. Wait for the next code in your app (up to 30 seconds).');
+    }
   }
 
   const publicUser = (u) => ({ userId: u.user_id, fullName: u.full_name, role: u.role, status: u.status });
 
-  function sessionResponse(user) {
-    return { accessToken: signAccess(user), expiresIn: ACCESS_TTL_SECONDS, user: publicUser(user) };
+  function sessionResponse(res, user, sid = crypto.randomUUID()) {
+    setSessionCookie(res, user, sid);
+    return { accessToken: signAccess(user, sid), expiresIn: ACCESS_TTL_SECONDS, sessionId: sid, user: publicUser(user) };
   }
 
   // Authorization: Bearer <JWT>. While the session is used, a fresh token is
@@ -180,14 +219,18 @@ function createApp({
       }
       throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Invalid token.');
     }
-    if (claims.stage !== 'access' || await isRevoked(claims.jti)) {
+    if (claims.stage !== 'access' || !isUuid(claims.sid) || await isRevoked(claims.sid)) {
       throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Invalid token.');
     }
     const user = await getUser(claims.sub);
     if (!user) throw new ApiError(401, 'ERR_UNAUTHORIZED', 'Invalid token.');
+    if (claims.pv !== passwordVersion(user)) {
+      throw new ApiError(401, 'ERR_SESSION_EXPIRED', 'Your password was changed. Please log in again.');
+    }
     req.user = user;
     req.claims = claims;
-    res.set('X-Access-Token', signAccess(user));
+    res.set('X-Access-Token', signAccess(user, claims.sid));
+    setSessionCookie(res, user, claims.sid);
     next();
   }
 
@@ -222,7 +265,16 @@ function createApp({
   app.disable('x-powered-by');
   app.disable('etag'); // no "304 not changed" replies: see no-store below
   app.set('trust proxy', process.env.VERCEL ? true : 'loopback');
+  app.use((req, res, next) => { res.set(securityHeaders); next(); });
   app.use(express.json({ limit: '10kb' }));
+  // PostgreSQL text cannot hold a zero character, and no real form sends one.
+  app.use((req, res, next) => {
+    const zero = (v) => typeof v === 'string' && v.includes('\0');
+    if (/%00/.test(req.originalUrl) || Object.values(req.body ?? {}).some(zero)) {
+      throw new ApiError(400, 'ERR_VALIDATION', 'The request has a character that is not allowed.');
+    }
+    next();
+  });
   app.use((req, res, next) => {
     req.requestId = crypto.randomUUID();
     res.set('X-Request-Id', req.requestId);
@@ -238,7 +290,7 @@ function createApp({
   api.post('/auth/register', async (req, res) => {
     await rateLimit(req, 'register');
     const { fullName, email, phone, password, mfaMethod = 'TOTP' } = req.body ?? {};
-    if (typeof fullName !== 'string' || !fullName.trim() || fullName.length > 100
+    if (!isValidName(fullName)
       || typeof email !== 'string' || !EMAIL_RE.test(email) || email.length > 254
       || typeof phone !== 'string' || !PHONE_RE.test(phone)
       || !['TOTP', 'SMS'].includes(mfaMethod) || typeof password !== 'string') {
@@ -286,16 +338,21 @@ function createApp({
     const claims = await readStageToken(mfaToken, 'enroll');
     const user = await getUser(claims.sub);
     if (!user) throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
-    if (!(await codeIsValid(user.user_id, code))) {
+    const codeId = await codeIsValid(user.user_id, code);
+    if (!codeId) {
       await audit(pool, { req, actor: user.user_id, type: 'MFA_ENROLL_FAILED', result: 'FAILURE' });
+      if (await tooManyWrongCodes(claims)) {
+        throw new ApiError(401, 'ERR_SESSION_EXPIRED', 'Too many wrong codes. Log in with your email and password to try the setup again.');
+      }
       throw new ApiError(401, 'ERR_INVALID_MFA', 'The verification code is not correct.');
     }
+    await useCode(codeId);
     await withTx(async (c) => {
       await c.query('UPDATE auth.mfa_factors SET is_verified = TRUE WHERE user_id = $1', [user.user_id]);
       await revoke(claims.jti, claims.exp, c);
       await audit(c, { req, actor: user.user_id, type: 'MFA_ENROLLED' });
     });
-    res.json(sessionResponse(user));
+    res.json(sessionResponse(res, user));
   });
 
   api.post('/auth/login', async (req, res) => {
@@ -331,6 +388,17 @@ function createApp({
     }
     await pool.query(`UPDATE auth.users SET failed_login_count = 0, locked_until = NULL,
       status = CASE status WHEN 'LOCKED' THEN 'ACTIVE' ELSE status END WHERE user_id = $1`, [user.user_id]);
+    // Someone who left before finishing the authenticator setup continues it here, after the right password.
+    const factor = await one(`SELECT method, secret_enc FROM auth.mfa_factors WHERE user_id = $1
+      ORDER BY is_verified DESC, created_at DESC LIMIT 1`, [user.user_id]);
+    const { verified } = await one('SELECT COALESCE(bool_or(is_verified), FALSE) AS verified FROM auth.mfa_factors WHERE user_id = $1', [user.user_id]);
+    if (factor?.secret_enc && !verified) {
+      return res.json({
+        mfaRequired: true,
+        mfaSetup: { method: factor.method, otpauthUri: totp.otpauthUri(totp.decryptSecret(factor.secret_enc, key), user.email) },
+        mfaToken: signStage(user, 'enroll'),
+      });
+    }
     res.json({ mfaRequired: true, mfaToken: signStage(user, 'mfa') });
   });
 
@@ -339,33 +407,54 @@ function createApp({
     const { mfaToken, code } = req.body ?? {};
     const claims = await readStageToken(mfaToken, 'mfa');
     const user = await getUser(claims.sub);
-    if (!user) throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
-    if (!(await codeIsValid(user.user_id, code))) {
+    if (!user || claims.pv !== passwordVersion(user)) throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
+    const codeId = await codeIsValid(user.user_id, code);
+    if (!codeId) {
       await audit(pool, { req, actor: user.user_id, type: 'MFA_FAILED', result: 'FAILURE' });
-      const { wrong_codes: wrong } = await one(`INSERT INTO auth.mfa_attempts (token_id, wrong_codes, expires_at)
-        VALUES ($1, 1, to_timestamp($2)) ON CONFLICT (token_id)
-        DO UPDATE SET wrong_codes = auth.mfa_attempts.wrong_codes + 1 RETURNING wrong_codes`, [claims.jti, claims.exp]);
-      if (wrong >= MFA_MAX_ATTEMPTS) {
-        await revoke(claims.jti, claims.exp); // contract 5.5: start again from the login
+      if (await tooManyWrongCodes(claims)) { // contract 5.5: start again from the login
         throw new ApiError(401, 'ERR_INVALID_MFA', 'Too many wrong codes. Please log in again.');
       }
       throw new ApiError(401, 'ERR_INVALID_MFA', 'The verification code is not correct.');
     }
+    await useCode(codeId);
     // The MFA token works once. Revoking it first means two requests with the same token can't both log in.
     const { rowCount } = await pool.query(`INSERT INTO auth.revoked_tokens (token_id, expires_at)
       VALUES ($1, to_timestamp($2)) ON CONFLICT (token_id) DO NOTHING`, [claims.jti, claims.exp]);
     if (rowCount === 0) throw new ApiError(401, 'ERR_INVALID_MFA', 'Invalid or expired verification token.');
     await audit(pool, { req, actor: user.user_id, type: user.role === 'ADMIN' ? 'ADMIN_LOGIN' : 'LOGIN_SUCCESS' });
-    res.json(sessionResponse(user));
+    res.json(sessionResponse(res, user));
   });
 
+  // After a page reload: the cookie of this login gives the page a new access token.
+  api.post('/auth/session', async (req, res) => {
+    const ended = () => new ApiError(401, 'ERR_SESSION_EXPIRED', 'Your session expired. Please log in again.');
+    const { sessionId } = req.body ?? {};
+    if (!isUuid(sessionId)) throw ended();
+    const prefix = `${cookieName(sessionId)}=`;
+    const cookie = (req.get('Cookie') || '').split('; ').find((c) => c.startsWith(prefix));
+    let claims;
+    try {
+      claims = jwt.verify(cookie ? cookie.slice(prefix.length) : '', secret, { algorithms: ['HS256'] });
+    } catch { throw ended(); }
+    if (claims.stage !== 'reload' || claims.sid !== sessionId || await isRevoked(sessionId)) throw ended();
+    const user = await getUser(claims.sub);
+    if (!user || claims.pv !== passwordVersion(user)) throw ended();
+    res.json(sessionResponse(res, user, sessionId));
+  });
+
+  async function endSession(req, res) {
+    // Tokens made by other requests of this login can be a little newer: block them for a full lifetime.
+    await revoke(req.claims.sid, Math.floor(Date.now() / 1000) + ACCESS_TTL_SECONDS + 60);
+    res.clearCookie(cookieName(req.claims.sid), cookieOptions);
+    res.removeHeader('X-Access-Token');
+  }
+
   api.post('/auth/logout', auth, async (req, res) => {
-    await revoke(req.claims.jti, req.claims.exp);
+    await endSession(req, res);
     // Keep the two session tables small: expired rows are no longer needed.
     await pool.query('DELETE FROM auth.revoked_tokens WHERE expires_at < now()');
     await pool.query('DELETE FROM auth.mfa_attempts WHERE expires_at < now()');
     await audit(pool, { req, actor: req.user.user_id, type: 'LOGOUT' });
-    res.removeHeader('X-Access-Token');
     res.status(204).end();
   });
 
@@ -374,7 +463,26 @@ function createApp({
     const accounts = await rows(`SELECT * FROM account.accounts WHERE user_id = $1 AND status <> 'CLOSED'
       ORDER BY account_type, account_number`, [req.user.user_id]);
     await audit(pool, { req, actor: req.user.user_id, type: 'BALANCE_INQUIRY' });
-    res.json(accounts.map((a) => accountView(a, minCents)));
+    // What is left of the 24-hour cash limit, so the Withdraw page can show it before the customer tries.
+    const taken = new Map((await rows(`SELECT source_account_id AS id, SUM(amount) AS sum FROM ledger.transactions
+      WHERE source_account_id = ANY($1::uuid[]) AND tx_type = 'WITHDRAWAL' AND status = 'COMPLETED'
+        AND created_at > now() - interval '24 hours' GROUP BY source_account_id`, [accounts.map((a) => a.account_id)]))
+      .map((r) => [r.id, r.sum]));
+    res.json(accounts.map((a) => ({
+      ...accountView(a, minCents),
+      cashLimit: dollars(rules.DAILY_WITHDRAWAL_CENTS),
+      cashLeft: dollars(Math.max(0, rules.DAILY_WITHDRAWAL_CENTS - (taken.get(a.account_id) ?? 0))),
+    })));
+  });
+
+  // Who gets the money? Shown before a transfer is confirmed: first name and one letter only.
+  api.get('/accounts/lookup/:number', auth, requireRole('CUSTOMER'), async (req, res) => {
+    await rateLimit(req, 'lookup');
+    const found = /^[0-9]{10}$/.test(req.params.number) && await one(`SELECT u.full_name FROM account.accounts a
+      JOIN auth.users u ON u.user_id = a.user_id WHERE a.account_number = $1 AND a.status <> 'CLOSED'`, [req.params.number]);
+    if (!found) throw new ApiError(404, 'ERR_ACCOUNT_NOT_FOUND', 'No customer has this account number. Please check it.');
+    const names = found.full_name.trim().split(/\s+/);
+    res.json({ name: names.length > 1 ? `${names[0]} ${[...names.at(-1)][0]}.` : names[0] });
   });
 
   // Transfers, deposit, withdraw and open Savings: server/money.js (same
@@ -382,6 +490,20 @@ function createApp({
   registerMoneyRoutes(api, {
     db: { query: (text, params) => current().query(text, params), withTx },
     auth, requireRole, audit, param, ApiError,
+  });
+
+  // After a password change: this device continues with new tokens, all others must log in again.
+  async function renewSession(req, res) {
+    const user = await getUser(req.user.user_id);
+    res.removeHeader('Set-Cookie');
+    setSessionCookie(res, user, req.claims.sid);
+    res.set('X-Access-Token', signAccess(user, req.claims.sid));
+  }
+
+  registerProfileRoutes(api, {
+    db: { query: (text, params) => current().query(text, params), withTx },
+    auth, requireRole, audit, rateLimit, codeIsValid, useCode, endSession, renewSession, ApiError, secret,
+    passwordRule: STRONG_PASSWORD_RE, bcryptCost: BCRYPT_COST,
   });
 
   api.get('/transactions/history', auth, requireRole('CUSTOMER'), async (req, res) => {
@@ -410,7 +532,10 @@ function createApp({
     const sqlWhere = where.join(' AND ');
     const { total } = await one(`SELECT COUNT(*) AS total FROM ledger.transactions t WHERE ${sqlWhere}`, args);
     const items = await rows(`SELECT t.*, s.account_number AS src_number, s.user_id AS src_user,
-        d.account_number AS dst_number, d.user_id AS dst_user
+        d.account_number AS dst_number, d.user_id AS dst_user,
+        CASE WHEN t.tx_type = 'TRANSFER_EXTERNAL' AND t.target_account_id IS NULL THEN
+          (SELECT l.details FROM audit.audit_logs l WHERE l.transaction_id = t.transaction_id
+            AND l.details LIKE 'BANK:%' LIMIT 1) END AS other_bank
       FROM ledger.transactions t
       LEFT JOIN account.accounts s ON s.account_id = t.source_account_id
       LEFT JOIN account.accounts d ON d.account_id = t.target_account_id
@@ -422,7 +547,8 @@ function createApp({
         transactionId: t.transaction_id,
         type: t.tx_type,
         from: t.src_number,
-        to: t.dst_number,
+        to: t.dst_number ?? t.other_bank?.split(':')[2] ?? null,
+        ...(t.other_bank && { toBank: t.other_bank.split(':')[1] }),
         amount: dollars(t.amount),
         direction: t.src_user === me && t.dst_user === me ? 'INTERNAL' : (t.src_user === me ? 'OUT' : 'IN'),
         status: t.status,

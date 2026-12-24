@@ -6,7 +6,7 @@ import { icon, svg } from './icons.js';
 import { qrImage } from './qr.js';
 
 
-const PASSWORD_RULES = [
+export const PASSWORD_RULES = [
   [/.{8,}/, 'At least 8 characters'],
   [/[A-Z]/, 'An upper-case letter'],
   [/[a-z]/, 'A lower-case letter'],
@@ -84,6 +84,7 @@ export function loginView({ go }) {
     busy(submit, true, 'Checking…');
     try {
       const res = await api.login(email.value.trim(), password.value);
+      if (res.mfaSetup) { showEnrollment(card, res, go); return; }
       session.setPendingMfa({ mfaToken: res.mfaToken, method: res.mfaMethod, email: email.value.trim() });
       go('#/mfa');
     } catch (err) {
@@ -95,12 +96,13 @@ export function loginView({ go }) {
     }
   } }, emailField, passwordField, submit);
 
-  return authCard(
+  const card = authCard(
     steps(1, 'password'),
     h('h1', { id: 'page-title', tabindex: '-1' }, 'Welcome back'),
     h('p', { class: 'lead' }, 'Log in with your email and password. Next, we ask for the code from your authenticator app.'),
     form,
     h('p', { class: 'auth-switch' }, 'New to Delta Bank? ', h('a', { href: '#/register' }, 'Create an account')));
+  return card;
 }
 
 // ---------- 2FA prompt ----------
@@ -128,7 +130,7 @@ export function mfaView({ go, registerTimer }) {
       session.start(res);
       go({ CUSTOMER: '#/dashboard', ADMIN: '#/admin/users', AUDITOR: '#/admin/audit' }[res.user.role] || '#/login');
     } catch (err) {
-      wrong += 1;
+      if (err.code !== 'ERR_CODE_USED') wrong += 1;
       if (wrong >= 3 || err.code === 'ERR_SESSION_EXPIRED' || err.code === 'ERR_UNAUTHORIZED') {
         session.clear();
         go('#/login');
@@ -154,6 +156,55 @@ export function mfaView({ go, registerTimer }) {
 }
 
 // ---------- Register + MFA enrollment ----------
+// ---------- Authenticator setup: after sign-up, or at login when it was not finished ----------
+function showEnrollment(container, res, go) {
+  container.classList.add('auth-card-wide');
+  const code = codeInput();
+  const codeField = field({ label: 'Type the 6-digit code from the app', input: code });
+  const verify = h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Confirm and open my dashboard');
+  const secret = res.mfaSetup.secret ?? new URLSearchParams((res.mfaSetup.otpauthUri || '').split('?')[1] || '').get('secret') ?? '';
+  const setup = res.mfaSetup.method === 'TOTP' && secret
+    ? h('div', { class: 'enroll' },
+      h('div', { class: 'enroll-qr' }, qrImage(res.mfaSetup.otpauthUri)),
+      h('div', { class: 'enroll-text' },
+        h('p', {}, 'Open Google Authenticator or Microsoft Authenticator and scan this code.'),
+        h('p', { class: 'muted small' }, 'Cannot scan it? Type this key into the app instead:'),
+        h('p', { class: 'secret', 'aria-label': `Secret key ${secret.split('').join(' ')}` },
+          secret.match(/.{1,4}/g).join(' '))))
+    : h('p', {}, res.mfaSetup.phone ? `We sent a code by SMS to ${res.mfaSetup.phone}.` : 'We sent a code by SMS to your mobile number.');
+
+  container.replaceChildren(
+    steps(2, 'authenticator app'),
+    h('h1', { id: 'page-title', tabindex: '-1' }, 'Set up your authenticator app'),
+    h('p', { class: 'lead' }, 'Every login asks for a code from this app, so only you can open your account.'),
+    setup,
+    h('form', { class: 'stack', novalidate: true, onsubmit: async (e) => {
+      e.preventDefault();
+      clearBanners();
+      if (!/^\d{6}$/.test(code.value)) { codeField.setError('The code has 6 digits.'); return code.focus(); }
+      codeField.setError('');
+      busy(verify, true, 'Verifying…');
+      try {
+        const done = await api.verifyEnrollment(res.mfaToken, code.value);
+        session.start(done);
+        go('#/dashboard');
+        showBanner('success', 'Your account is ready. A Current account has been opened for you.');
+      } catch (err) {
+        if (err.code === 'ERR_SESSION_EXPIRED') { // too many wrong codes, or more than 5 minutes
+          go('#/login');
+          showBanner('error', err.message);
+          return;
+        }
+        showError(err);
+        code.value = '';
+        code.focus();
+      } finally {
+        busy(verify, false, 'Confirm and open my dashboard');
+      }
+    } }, codeField, verify));
+  container.querySelector('h1').focus();
+}
+
 export function registerView({ go }) {
   const container = authCard();
   container.classList.add('auth-card-wide');
@@ -206,7 +257,7 @@ export function registerView({ go }) {
         fullName: fullName.value.trim(), email: email.value.trim(), phone: phone.value.trim(),
         password: password.value, mfaMethod: 'TOTP',
       });
-      showEnrollment(res);
+      showEnrollment(container, res, go);
     } catch (err) {
       showError(err);
     } finally {
@@ -219,48 +270,6 @@ export function registerView({ go }) {
   h('div', { class: 'col-6' }, fields.password, ruleList),
   h('div', { class: 'col-6' }, fields.confirm),
   h('div', { class: 'col-12' }, submit));
-
-  function showEnrollment(res) {
-    const code = codeInput();
-    const codeField = field({ label: 'Type the 6-digit code from the app', input: code });
-    const verify = h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Confirm and open my dashboard');
-    const secret = res.mfaSetup.secret ?? new URLSearchParams((res.mfaSetup.otpauthUri || '').split('?')[1] || '').get('secret') ?? '';
-    const setup = res.mfaSetup.method === 'TOTP' && secret
-      ? h('div', { class: 'enroll' },
-        h('div', { class: 'enroll-qr' }, qrImage(res.mfaSetup.otpauthUri)),
-        h('div', { class: 'enroll-text' },
-          h('p', {}, 'Open Google Authenticator or Microsoft Authenticator and scan this code.'),
-          h('p', { class: 'muted small' }, 'Cannot scan it? Type this key into the app instead:'),
-          h('p', { class: 'secret', 'aria-label': `Secret key ${secret.split('').join(' ')}` },
-            secret.match(/.{1,4}/g).join(' '))))
-      : h('p', {}, res.mfaSetup.phone ? `We sent a code by SMS to ${res.mfaSetup.phone}.` : 'We sent a code by SMS to your mobile number.');
-
-    container.replaceChildren(
-      steps(2, 'authenticator app'),
-      h('h1', { id: 'page-title', tabindex: '-1' }, 'Set up your authenticator app'),
-      h('p', { class: 'lead' }, 'Every login asks for a code from this app, so only you can open your account.'),
-      setup,
-      h('form', { class: 'stack', novalidate: true, onsubmit: async (e) => {
-        e.preventDefault();
-        clearBanners();
-        if (!/^\d{6}$/.test(code.value)) { codeField.setError('The code has 6 digits.'); return code.focus(); }
-        codeField.setError('');
-        busy(verify, true, 'Verifying…');
-        try {
-          const done = await api.verifyEnrollment(res.mfaToken, code.value);
-          session.start(done);
-          go('#/dashboard');
-          showBanner('success', 'Your account is ready. A Current account has been opened for you.');
-        } catch (err) {
-          showError(err);
-          code.value = '';
-          code.focus();
-        } finally {
-          busy(verify, false, 'Confirm and open my dashboard');
-        }
-      } }, codeField, verify));
-    container.querySelector('h1').focus();
-  }
 
   container.append(
     steps(1, 'your details'),

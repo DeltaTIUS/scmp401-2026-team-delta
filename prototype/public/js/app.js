@@ -1,13 +1,15 @@
 // Router, page layout and the 15-minute idle timeout.
 // Routes follow the information architecture: Public -> Pre-MFA -> Customer / Admin.
 
-import { api, session, onSessionExpired } from './api.js';
+import { api, session, onSessionExpired, restoreSession } from './api.js';
 import { h, clearBanners, showBanner } from './ui.js';
 import { icon, deltaMark, cardFacets } from './icons.js';
 import { loginView, mfaView, registerView } from './views-auth.js';
 import {
   dashboardView, depositView, withdrawView, transferView, openSavingsView, receiptView, historyView,
 } from './views-customer.js';
+import { cardView, settingsView } from './views-profile.js';
+import { takePayLink, hasPayLink } from './pay-link.js';
 import { adminUsersView, adminAuditView, adminParametersView } from './views-admin.js';
 
 const ROUTES = {
@@ -21,6 +23,8 @@ const ROUTES = {
   '#/open-savings': { view: openSavingsView, access: ['CUSTOMER'], title: 'Open a Savings account' },
   '#/receipt': { view: receiptView, access: ['CUSTOMER'], title: 'Receipt' },
   '#/history': { view: historyView, access: ['CUSTOMER'], title: 'Transaction history' },
+  '#/card': { view: cardView, access: ['CUSTOMER'], title: 'My card' },
+  '#/settings': { view: settingsView, access: ['CUSTOMER', 'ADMIN', 'AUDITOR'], title: 'Settings' },
   '#/admin/users': { view: adminUsersView, access: ['ADMIN'], title: 'Customer accounts' },
   '#/admin/audit': { view: adminAuditView, access: ['ADMIN', 'AUDITOR'], title: 'Audit log' },
   '#/admin/parameters': { view: adminParametersView, access: ['ADMIN'], title: 'Bank settings' },
@@ -29,11 +33,16 @@ const ROUTES = {
 // Side menu order. On phones the same links sit in a bar at the bottom, with Transfer in the middle.
 const NAV = {
   CUSTOMER: [['#/dashboard', 'Home', 'home'], ['#/transfer', 'Transfer', 'transfer'], ['#/deposit', 'Deposit', 'deposit'],
-    ['#/withdraw', 'Withdraw', 'withdraw'], ['#/history', 'History', 'list']],
-  ADMIN: [['#/admin/users', 'Customers', 'users'], ['#/admin/audit', 'Audit log', 'audit'], ['#/admin/parameters', 'Bank settings', 'sliders']],
-  AUDITOR: [['#/admin/audit', 'Audit log', 'audit']],
+    ['#/withdraw', 'Withdraw', 'withdraw'], ['#/history', 'History', 'list'],
+    ['#/card', 'My card', 'card'], ['#/settings', 'Settings', 'settings']],
+  ADMIN: [['#/admin/users', 'Customers', 'users'], ['#/admin/audit', 'Audit log', 'audit'], ['#/admin/parameters', 'Bank settings', 'sliders'],
+    ['#/settings', 'Settings', 'settings']],
+  AUDITOR: [['#/admin/audit', 'Audit log', 'audit'], ['#/settings', 'Settings', 'settings']],
 };
-const TABS = { CUSTOMER: ['#/dashboard', '#/deposit', '#/transfer', '#/withdraw', '#/history'] };
+const TABS = {
+  CUSTOMER: ['#/dashboard', '#/deposit', '#/transfer', '#/withdraw', '#/history'],
+  ADMIN: ['#/admin/users', '#/admin/audit', '#/admin/parameters'], AUDITOR: ['#/admin/audit'],
+};
 const ROLE_NAMES = { CUSTOMER: 'Customer', ADMIN: 'Administrator', AUDITOR: 'Auditor' };
 
 const HOME = { CUSTOMER: '#/dashboard', ADMIN: '#/admin/users', AUDITOR: '#/admin/audit' };
@@ -92,7 +101,8 @@ function renderChrome(user, current) {
         logoutButton())));
 
   top.replaceChildren(
-    h('div', { class: 'topbar-inner' }, brand(user), h('div', { class: 'top-actions' }, themeButton(), logoutButton())),
+    h('div', { class: 'topbar-inner' }, brand(user), h('div', { class: 'top-actions' },
+      h('a', { class: 'btn-icon', href: '#/settings', 'aria-label': 'Settings', title: 'Settings' }, icon('settings')), themeButton(), logoutButton())),
     h('nav', { class: 'tabbar', 'aria-label': 'Main' }, h('ul', {}, tabOrder.map((l) =>
       h('li', {}, link(l, `tab${l[0] === '#/transfer' ? ' tab-main' : ''}`))))));
 }
@@ -132,6 +142,7 @@ function render() {
   timers.forEach(clearInterval);
   timers = [];
   clearBanners();
+  const badPayLink = takePayLink() === false;
   const hash = ROUTES[location.hash] ? location.hash : homeFor(session.user);
   const route = ROUTES[hash];
   const user = session.user;
@@ -140,16 +151,18 @@ function render() {
   if (route.access !== 'public' && (!user || !session.token)) { go('#/login'); return; }
   if (route.access !== 'public' && !route.access.includes(user.role)) { go(homeFor(user)); return; }
   if (route.access === 'public' && user && session.token) { go(homeFor(user)); return; }
+  if (hash === '#/dashboard' && hasPayLink()) { go('#/transfer'); return; } // came from a payment QR code
   if (hash !== location.hash) history.replaceState(null, '', hash);
 
   document.title = `${route.title} | Delta Bank`;
   renderChrome(user, hash);
   window.scrollTo(0, 0);
   const main = document.getElementById('main');
-  const page = route.view({ go, registerTimer });
+  const page = route.view({ go, registerTimer, refreshChrome: () => renderChrome(session.user, hash) });
   if (location.hash !== hash) return; // the view redirected (for example no pending 2FA step)
   main.replaceChildren(page);
   // Move focus to the page heading so screen-reader users hear the new page.
+  if (badPayLink) showBanner('error', 'This payment link is not complete. Ask for the account number, or scan the code again.');
   const heading = main.querySelector('h1');
   if (heading) heading.focus({ preventScroll: true });
 }
@@ -173,15 +186,16 @@ setInterval(() => {
   }
 }, 10000);
 
-onSessionExpired(() => {
+onSessionExpired((err) => {
   session.clear();
   go('#/login');
-  showBanner('info', 'Your session has expired. Please log in again.', 'ERR_SESSION_EXPIRED');
+  // The server says why: 15 minutes without activity, a changed password, or too many wrong tries.
+  showBanner('info', err.code === 'ERR_SESSION_EXPIRED' ? err.message : 'Your session has expired. Please log in again.', 'ERR_SESSION_EXPIRED');
 });
 
 // Optional 12-column grid overlay for wireframe screenshots: add ?grid=1 to the URL.
 if (new URLSearchParams(location.search).has('grid')) document.body.classList.add('show-grid');
 
-window.addEventListener('hashchange', render);
+// Only popstate: a click on a link fires both popstate and hashchange, and the page would load twice.
 window.addEventListener('popstate', render);
-render();
+restoreSession().finally(render); // after a reload, continue on the same page
