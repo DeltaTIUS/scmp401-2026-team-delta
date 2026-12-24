@@ -137,9 +137,8 @@ export function mfaView({ go, registerTimer }) {
         showBanner('error', 'Too many wrong or expired codes. Please log in again.', 'ERR_INVALID_MFA');
         return;
       }
-      showError(err);
       code.value = '';
-      code.focus();
+      if (['ERR_INVALID_MFA', 'ERR_CODE_USED'].includes(err.code)) codeField.fail(err.message); else showError(err);
     } finally {
       busy(submit, false, 'Verify and log in');
     }
@@ -195,9 +194,8 @@ function showEnrollment(container, res, go) {
           showBanner('error', err.message);
           return;
         }
-        showError(err);
         code.value = '';
-        code.focus();
+        if (['ERR_INVALID_MFA', 'ERR_CODE_USED'].includes(err.code)) codeField.fail(err.message); else showError(err);
       } finally {
         busy(verify, false, 'Confirm and open my dashboard');
       }
@@ -238,7 +236,7 @@ export function registerView({ go }) {
     e.preventDefault();
     clearBanners();
     const errors = {
-      fullName: fullName.value.trim().length >= 2 ? '' : 'Enter your full name.',
+      fullName: /^[\p{L}\p{M}][\p{L}\p{M} .'’-]+$/u.test(fullName.value.trim()) ? '' : 'Enter your full name, letters only.',
       email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.value.trim()) ? '' : 'Enter a valid email address.',
       phone: /^\+?[0-9]{8,15}$/.test(phone.value.trim()) ? '' : 'Enter 8 to 15 digits, optionally starting with +.',
       password: PASSWORD_RULES.every(([re]) => re.test(password.value)) ? '' : 'The password does not meet every rule below.',
@@ -247,8 +245,7 @@ export function registerView({ go }) {
     Object.entries(errors).forEach(([k, msg]) => fields[k].setError(msg));
     const firstBad = Object.keys(errors).find((k) => errors[k]);
     if (firstBad) {
-      showBanner('error', 'Please fix the highlighted fields.', 'ERR_VALIDATION');
-      fields[firstBad].querySelector('input').focus();
+      fields[firstBad].fail(errors[firstBad]);
       return;
     }
     busy(submit, true, 'Creating…');
@@ -259,7 +256,8 @@ export function registerView({ go }) {
       });
       showEnrollment(container, res, go);
     } catch (err) {
-      showError(err);
+      const about = { ERR_EMAIL_TAKEN: 'email', ERR_PHONE_TAKEN: 'phone', ERR_WEAK_PASSWORD: 'password' }[err.code];
+      if (about) fields[about].fail(err.message); else showError(err);
     } finally {
       busy(submit, false, 'Create account');
     }

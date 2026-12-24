@@ -468,11 +468,19 @@ function createApp({
       WHERE source_account_id = ANY($1::uuid[]) AND tx_type = 'WITHDRAWAL' AND status = 'COMPLETED'
         AND created_at > now() - interval '24 hours' GROUP BY source_account_id`, [accounts.map((a) => a.account_id)]))
       .map((r) => [r.id, r.sum]));
-    res.json(accounts.map((a) => ({
-      ...accountView(a, minCents),
-      cashLimit: dollars(rules.DAILY_WITHDRAWAL_CENTS),
-      cashLeft: dollars(Math.max(0, rules.DAILY_WITHDRAWAL_CENTS - (taken.get(a.account_id) ?? 0))),
-    })));
+    res.json(accounts.map((a) => {
+      // Freezing changes the customer, not the accounts. req.user is read again for every request,
+      // so an open page sees a freeze or unfreeze at its next refresh.
+      const frozen = req.user.status === 'FROZEN' || a.status === 'FROZEN';
+      const view = accountView(a, minCents);
+      return {
+        ...view,
+        frozen,
+        available: frozen ? 0 : view.available,
+        cashLimit: dollars(rules.DAILY_WITHDRAWAL_CENTS),
+        cashLeft: frozen ? 0 : dollars(Math.max(0, rules.DAILY_WITHDRAWAL_CENTS - (taken.get(a.account_id) ?? 0))),
+      };
+    }));
   });
 
   // Who gets the money? Shown before a transfer is confirmed: first name and one letter only.

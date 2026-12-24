@@ -80,18 +80,20 @@ export function clearBanners() {
 }
 
 // kind: 'error' | 'warning' | 'success' | 'info'
-export function showBanner(kind, message, code = null) {
+// The message is at the top of the page, so scroll to it. Not for background refreshes (scroll: false).
+export function showBanner(kind, message, code = null, { scroll = true } = {}) {
   const icons = { error: 'error', warning: 'alert', success: 'check', info: 'info' };
   const banner = h('div', { class: `banner banner-${kind}`, role: kind === 'error' ? 'alert' : 'status' },
     h('span', { class: 'banner-icon' }, icon(icons[kind], 22)),
     h('p', { class: 'banner-text' }, message, code ? h('span', { class: 'banner-code' }, code) : null),
     h('button', { class: 'banner-close', type: 'button', 'aria-label': 'Dismiss message', onclick: () => banner.remove() }, icon('cross', 18)));
   bannerRegion().replaceChildren(banner);
+  if (scroll) banner.scrollIntoView({ block: 'nearest' });
   return banner;
 }
 
-export function showError(err) {
-  showBanner('error', err.message || 'Something went wrong.', err.code || 'ERR_INTERNAL');
+export function showError(err, options) {
+  showBanner('error', err.message || 'Something went wrong.', err.code || 'ERR_INTERNAL', options);
 }
 
 // ---------- Form fields with labels, hints and inline errors ----------
@@ -114,6 +116,12 @@ export function field({ label, input, hint = null, lead = null, trail = null }) 
     errorEl.hidden = !message;
     if (message) input.setAttribute('aria-invalid', 'true');
     else input.removeAttribute('aria-invalid');
+  };
+  // Shows the message under this field and brings the customer to it.
+  wrapper.fail = (message) => {
+    wrapper.setError(message);
+    input.focus({ preventScroll: true });
+    wrapper.scrollIntoView({ block: 'center' });
   };
   return wrapper;
 }

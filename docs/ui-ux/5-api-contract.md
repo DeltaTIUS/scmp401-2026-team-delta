@@ -32,7 +32,7 @@ This section is the contract between the web front end and the back end. Both si
 | POST | `/me/password` | any | Change the password: `{currentPassword, newPassword, code}`; the third wrong try ends the login, and a change logs out every other device | 204 | 400, 401, 429 |
 | GET | `/me/card` | CUSTOMER | The demo card of the Current account; its number and CVC are calculated, not stored | 200 | 401, 403, 404 |
 | GET | `/accounts/lookup/{number}` | CUSTOMER | Who owns this account number: `{name}`, first name and one letter, shown before a transfer is confirmed | 200 | 401, 403, 404, 429 |
-| GET | `/accounts/me` | CUSTOMER | Own accounts, balances, overdraft and what is left of the cash limit (UC-04) | 200 | 401, 403 |
+| GET | `/accounts/me` | CUSTOMER | Own accounts, balances, overdraft, what is left of the cash limit, and `frozen` with the status of this moment: then `available` and `cashLeft` are 0 (UC-04) | 200 | 401, 403 |
 | POST | `/accounts` | CUSTOMER | Open the Savings account: `{type: "SAVINGS", fromAccountId, amount}`, at least $100.00 moved from the own Current balance (not the overdraft); one per customer | 201 | 400, 401, 403, 404, 409 |
 | POST | `/transfers` | CUSTOMER | Atomic internal or external transfer (CR-1) | 201 | 400, 401, 403, 404, 409, 500, 503 |
 | POST | `/transactions/deposit` | CUSTOMER | Deposit (UC-05, from M2) | 201 | 400, 401, 403, 404, 409, 500, 503 |
